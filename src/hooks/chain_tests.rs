@@ -119,7 +119,7 @@ async fn chain_allow_without_rewrite_returns_guard_body() {
         delay_ms: 0,
     }])
     .await;
-    let payload = bash_payload("grep foo a.txt");
+    let payload = bash_payload("du -sh .");
     let result = evaluate_pretool_chain(
         &UpstreamClient::build_upstream_client(),
         &hooks_for(port, true, 2000),
@@ -261,7 +261,7 @@ async fn chain_rewrite_then_guard_deny_keeps_deny() {
     assert_eq!(&result.body[..], CLI_GUARD_DENY.as_bytes());
     assert_eq!(result.saved_ms, None);
     let seen = received.lock().expect("잠금");
-    assert!(seen[0].contains("bat --plain --paging=never a.txt && grep x b.txt"));
+    assert!(seen[0].contains("bat --plain --paging=never a.txt && rg --path-separator // x b.txt"));
 }
 
 // 10. 최상위 block 판정 -------------------------------------------------------

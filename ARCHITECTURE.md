@@ -57,7 +57,7 @@ claude-monitor/
 │   ├── hooks/
 │   │   ├── mod.rs : hook server routes, request limits
 │   │   ├── chain.rs : pretool-chain decision, guard answer synthesis, fail-closed
-│   │   ├── rewrite.rs : conservative Bash rewrite (cat, ls, eza, git diff)
+│   │   ├── rewrite.rs : conservative Bash rewrite (cat, ls, eza, git diff, grep)
 │   │   ├── relay.rs : instrumented relay of other hook routes
 │   │   ├── standby.rs : standby hint route, additionalContext answer for tool failures and prompts
 │   │   ├── statusline.rs : statusline route: validate the posted metrics, add the server timestamp, store a limit snapshot, no hook event row
@@ -298,7 +298,7 @@ sequenceDiagram
     participant R as cm hooks 47333
     participant G as Guard 47321
     C->>R: POST /hook/pretool-chain
-    Note over R: rewrite cat, ls, eza, git diff
+    Note over R: rewrite cat, ls, eza, git diff, grep
     R->>G: POST /hook/pretool-guard
     alt guard unreachable or late
         R-->>C: deny, fail-closed

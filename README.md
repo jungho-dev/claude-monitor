@@ -17,7 +17,7 @@
     - Stores it in one SQLite file and serves aggregates over the admin API, the dashboard, and daily and weekly reports.
     - Estimates cost per model from a built-in rate table (cache writes priced separately for the 5-minute and 1-hour cache) that `[pricing.models]` in `config.toml` can override.
     - Shows the official 5-hour and 7-day plan limits, context use, and the prompt cache timer from the status line, and offers a limit check for scripts (`status --once`).
-    - Rewrites legacy CLI calls in Bash hooks (`cat`, `ls`, `git diff`) before your guard denies them, then lets the guard re-check the final command.
+    - Rewrites legacy CLI calls in Bash hooks (`cat`, `ls`, `git diff`, `grep`) before your guard denies them, then lets the guard re-check the final command.
     - Copes with forced Modern Standby: while Claude Code is active it asks Windows to postpone system sleep (the screen-off and lock policy stays untouched), records each standby gap, and tells the agent after resume that a failure overlapping a gap is environmental.
 5. **Highlights**
     - One binary with a bundled SQLite (WAL); no Node, Python, or database server.
@@ -516,7 +516,14 @@ cargo uninstall claude-monitor
 4. **git diff**
     - `git diff` gets ` | delta` appended.
     - It is left alone with summary flags (`--stat`, `--shortstat`, `--numstat`, `--name-only`, `--name-status`, `--quiet`, `--exit-code`, `--check`, `--summary`, `--no-patch`, `-s`), `--no-index`, a redirection, an existing pipe, or a directly following `&&` or `||` (a pipe would replace the exit code).
-5. **Everything else**
+5. **grep**
+    - `grep`, `egrep`, and `fgrep` become `rg --path-separator //` with flags of the same meaning: `-c` gets `--include-zero`, `-L` becomes `--files-without-match`, `-s` `--no-messages`, `-h` `--no-filename`, `-R` `-L`, `--include`, `--exclude`, and `--exclude-dir` become `-g` globs, `-r`, `-E`, `-G`, and `-I` are dropped, and two or more targets get `-j1` to keep grep's file order.
+    - `//` is the Git Bash form of `/`, because MSYS turns a bare `/` argument into the Git install path.
+    - A basic (BRE) pattern is translated to rg syntax (`\|` becomes `|`, a bare `+` becomes `\+`) and single-quoted; a pattern with `$` gets `--crlf` so `$` still matches before a CRLF line end.
+    - `-r` with no path searches `.`; rg then skips `.gitignore`d and hidden files, which `grep -r` would search, and the note says so.
+    - It is left alone (grep runs as written) for any other flag (`-P`, `-f`, `-z`, `-b`, and the rest), a shell variable in the pattern, `\<`, `\>`, back references, or another escape whose meaning differs, `^` or `$` in the middle of a basic pattern, a leading `*`, a backslash or nested `[` inside a bracket expression, and no path without piped or redirected input.
+    - rg keeps the `\r` of CRLF lines in its output, while Git Bash `grep` reads in text mode and drops it.
+6. **Everything else**
     - Commands are split on `&&`, `||`, `;`, and `|`, and each part is converted on its own.
     - One `cat` or `ls` part that cannot be converted leaves the whole command untouched.
     - Newlines, heredocs, backticks, `$(`, `$'`, `${`, `[[`, `case`, process substitution, unbalanced quotes, comments, `&`, parentheses, unquoted braces, non-ASCII whitespace, unquoted non-ASCII text, and a trailing backslash leave it untouched too.

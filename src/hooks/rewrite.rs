@@ -1,5 +1,5 @@
 //! hooks/rewrite.rs
-//! Bash 명령 보수적 재작성 (cat→bat, ls→eza, 경로 없는 eza, git diff→delta 파이프).
+//! Bash 명령 보수적 재작성 (cat→bat, ls→eza, 경로 없는 eza, git diff→delta 파이프, grep→rg).
 
 const BAT_PREFIX: &str = "bat --plain --paging=never";
 const LS_FLAGS: [&str; 10] = [
@@ -19,6 +19,52 @@ const DIFF_SKIP_FLAGS: [&str; 12] = [
     "--no-patch",
     "-s",
 ];
+// grep 짧은 플래그 → 같은 뜻의 rg 플래그 (정규식 방식·재귀·값 받는 플래그 제외)
+const GREP_SHORT_FLAGS: [(char, &str); 14] = [
+    ('i', "-i"),
+    ('v', "-v"),
+    ('n', "-n"),
+    ('c', "-c --include-zero"),
+    ('l', "-l"),
+    ('L', "--files-without-match"),
+    ('o', "-o"),
+    ('w', "-w"),
+    ('x', "-x"),
+    ('q', "-q"),
+    ('s', "--no-messages"),
+    ('H', "-H"),
+    ('h', "--no-filename"),
+    ('a', "-a"),
+];
+// grep 값 없는 긴 플래그 → 짧은 플래그 문자
+const GREP_LONG_FLAGS: [(&str, char); 20] = [
+    ("ignore-case", 'i'),
+    ("invert-match", 'v'),
+    ("line-number", 'n'),
+    ("count", 'c'),
+    ("files-with-matches", 'l'),
+    ("files-without-match", 'L'),
+    ("only-matching", 'o'),
+    ("word-regexp", 'w'),
+    ("line-regexp", 'x'),
+    ("quiet", 'q'),
+    ("silent", 'q'),
+    ("no-messages", 's'),
+    ("with-filename", 'H'),
+    ("no-filename", 'h'),
+    ("text", 'a'),
+    ("extended-regexp", 'E'),
+    ("fixed-strings", 'F'),
+    ("basic-regexp", 'G'),
+    ("recursive", 'r'),
+    ("dereference-recursive", 'R'),
+];
+// GNU BRE 에서 역슬래시가 붙어야 연산자인 문자 (rg 는 반대)
+const BRE_OPERATORS: &str = "|(){}+?";
+// 역슬래시 뒤에서 grep 과 rg 가 같은 문자 부류
+const GREP_CLASS_ESCAPES: &str = "sSwWbB";
+// 역슬래시 뒤에서 뜻이 갈리는 문장부호 (단어·버퍼 경계)
+const GREP_ESCAPE_REJECT: &str = "<>`'";
 
 // 1. 재작성 결과 --------------------------------------------------------------
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +97,30 @@ enum SegmentVerdict {
     Reject,
 }
 
-// 5. 명령 재작성 --------------------------------------------------------------
+// 5. grep 정규식 방식 ---------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrepSyntax {
+    Basic,
+    Extended,
+    Fixed,
+}
+
+// 6. grep 다음 토큰 용도 ------------------------------------------------------
+enum GrepPending {
+    Nothing,
+    Redirect,
+    Pattern,
+    Count(char),
+}
+
+// 7. grep 옵션 해석 상태 ------------------------------------------------------
+struct GrepArgs {
+    syntax: GrepSyntax,
+    recursive: bool,
+    rg_flags: Vec<String>,
+}
+
+// 8. 명령 재작성 --------------------------------------------------------------
 /// 변환 가능한 구간만 바꾼 새 명령. 의심스러우면 None (가드가 기존대로 판정).
 pub fn rewrite_bash_command(command: &str) -> Option<BashRewrite> {
     // 1. 구간 분해
@@ -89,7 +158,7 @@ pub fn rewrite_bash_command(command: &str) -> Option<BashRewrite> {
     })
 }
 
-// 6. 명령 분해 ----------------------------------------------------------------
+// 9. 명령 분해 ----------------------------------------------------------------
 // 따옴표·이스케이프 인식 순회, 위험 구문은 None
 fn scan_command(command: &str) -> Option<Vec<Segment>> {
     // 1. 위험 구문 거부 (bash 와 토큰 해석이 달라질 수 있는 구문 포함)
@@ -238,7 +307,7 @@ fn scan_command(command: &str) -> Option<Vec<Segment>> {
     Some(segments)
 }
 
-// 7. 구간 변환 분기 -----------------------------------------------------------
+// 10. 구간 변환 분기 ----------------------------------------------------------
 fn convert_segment(command: &str, segment: &Segment, previous_separator: &str) -> SegmentVerdict {
     // 1. 빈 구간
     let Some(first) = segment.tokens.first() else {
@@ -264,11 +333,15 @@ fn convert_segment(command: &str, segment: &Segment, previous_separator: &str) -
         "ls" => convert_ls(command, segment),
         "eza" => convert_eza(command, segment),
         "git" => convert_git_diff(command, segment, previous_separator),
+        "grep" | "egrep" | "fgrep" => convert_grep(command, segment, previous_separator)
+            .map_or(SegmentVerdict::Keep, |(text, note)| {
+                SegmentVerdict::Changed { text, note }
+            }),
         _ => SegmentVerdict::Keep,
     }
 }
 
-// 8. cat 변환 -----------------------------------------------------------------
+// 11. cat 변환 ----------------------------------------------------------------
 fn convert_cat(command: &str, segment: &Segment) -> SegmentVerdict {
     // 1. 인자 검사
     let arguments = &segment.tokens[1..];
@@ -296,7 +369,7 @@ fn convert_cat(command: &str, segment: &Segment) -> SegmentVerdict {
     }
 }
 
-// 9. ls 변환 ------------------------------------------------------------------
+// 12. ls 변환 -----------------------------------------------------------------
 fn convert_ls(command: &str, segment: &Segment) -> SegmentVerdict {
     // 1. 플래그·경로 분리
     let mut flags: Vec<String> = Vec::new();
@@ -346,7 +419,7 @@ fn convert_ls(command: &str, segment: &Segment) -> SegmentVerdict {
     }
 }
 
-// 10. eza 경로 보강 -----------------------------------------------------------
+// 13. eza 경로 보강 -----------------------------------------------------------
 fn convert_eza(command: &str, segment: &Segment) -> SegmentVerdict {
     // 1. 플래그만 있는 구간 확인
     for token in &segment.tokens[1..] {
@@ -369,7 +442,7 @@ fn convert_eza(command: &str, segment: &Segment) -> SegmentVerdict {
     }
 }
 
-// 11. git diff 파이프 ---------------------------------------------------------
+// 14. git diff 파이프 ---------------------------------------------------------
 fn convert_git_diff(command: &str, segment: &Segment, previous_separator: &str) -> SegmentVerdict {
     // 1. git diff 구간 확인
     let is_diff = segment
@@ -408,7 +481,342 @@ fn convert_git_diff(command: &str, segment: &Segment, previous_separator: &str) 
     }
 }
 
-// 12. 토큰 값 복원 ------------------------------------------------------------
+// 15. grep → rg 변환 ----------------------------------------------------------
+// 같은 뜻으로 옮길 수 없는 플래그·패턴이면 None (grep 그대로 실행)
+fn convert_grep(
+    command: &str,
+    segment: &Segment,
+    previous_separator: &str,
+) -> Option<(String, &'static str)> {
+    // 1. 명령 이름별 정규식 방식
+    let first = &segment.tokens[0];
+    let syntax = match &command[first.start..first.end] {
+        "egrep" => GrepSyntax::Extended,
+        "fgrep" => GrepSyntax::Fixed,
+        _ => GrepSyntax::Basic,
+    };
+    let mut args = GrepArgs {
+        syntax,
+        recursive: false,
+        rg_flags: Vec::new(),
+    };
+
+    // 2. 인자 분류 (패턴·위치 인자·리다이렉션은 원문 보존)
+    let mut patterns: Vec<(&str, String)> = Vec::new();
+    let mut positionals: Vec<(&str, String)> = Vec::new();
+    let mut redirects: Vec<&str> = Vec::new();
+    let mut reads_redirect = false;
+    let mut options_done = false;
+    let mut pending = GrepPending::Nothing;
+    for token in &segment.tokens[1..] {
+        let raw = &command[token.start..token.end];
+        let value = unquote_token(raw);
+        match std::mem::replace(&mut pending, GrepPending::Nothing) {
+            GrepPending::Redirect => {
+                redirects.push(raw);
+                continue;
+            }
+            GrepPending::Pattern => {
+                patterns.push((raw, value));
+                continue;
+            }
+            GrepPending::Count(flag)
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                args.rg_flags.push(format!("-{flag} {value}"));
+                continue;
+            }
+            GrepPending::Count(_) => return None,
+            GrepPending::Nothing => {}
+        }
+        if token.redirect {
+            reads_redirect |= raw.contains('<');
+            pending = if raw.ends_with(['<', '>']) {
+                GrepPending::Redirect
+            } else {
+                GrepPending::Nothing
+            };
+            redirects.push(raw);
+            continue;
+        }
+        if options_done || !value.starts_with('-') || value == "-" {
+            positionals.push((raw, value));
+            continue;
+        }
+        if value == "--" {
+            options_done = true;
+            continue;
+        }
+        let cluster = match value.strip_prefix("--") {
+            Some(long) => read_grep_long_option(long, &mut args)?,
+            None => value[1..].to_string(),
+        };
+        pending = read_grep_short_option(&cluster, &mut args)?;
+    }
+
+    // 3. 패턴과 검색 대상 분리 (-e 가 없으면 첫 위치 인자가 패턴)
+    if !matches!(pending, GrepPending::Nothing) {
+        return None;
+    }
+    let explicit_patterns = !patterns.is_empty();
+    if !explicit_patterns && positionals.is_empty() {
+        return None;
+    }
+    if !explicit_patterns {
+        patterns.push(positionals.remove(0));
+    }
+
+    // 4. 검색 대상 없음 (grep 은 표준 입력, -r 이면 현재 폴더)
+    let reads_stdin = previous_separator == "|" || reads_redirect;
+    if positionals.is_empty() && !args.recursive && !reads_stdin {
+        return None;
+    }
+    let mut targets: Vec<&str> = positionals.iter().map(|(raw, _)| *raw).collect();
+    if targets.is_empty() && args.recursive {
+        targets.push(".");
+    }
+
+    // 5. 패턴 변환
+    let mut rg_patterns: Vec<String> = Vec::new();
+    for (raw, value) in &patterns {
+        rg_patterns.push(translate_grep_pattern(raw, value, args.syntax)?);
+    }
+
+    // 6. rg 명령 조립 (역슬래시 대신 /, Git Bash 가 / 를 경로로 바꿔 //)
+    let mut words: Vec<String> = vec!["rg".to_string(), "--path-separator //".to_string()];
+    if args.syntax == GrepSyntax::Fixed {
+        words.push("-F".to_string());
+    }
+    if rg_patterns.iter().any(|pattern| pattern.contains('$')) {
+        words.push("--crlf".to_string());
+    }
+    words.extend(args.rg_flags);
+    if targets.len() > 1 {
+        words.push("-j1".to_string());
+    }
+    if explicit_patterns {
+        words.extend(rg_patterns.iter().map(|pattern| format!("-e {pattern}")));
+    }
+    if options_done {
+        words.push("--".to_string());
+    }
+    if !explicit_patterns {
+        words.extend(rg_patterns);
+    }
+    words.extend(targets.iter().map(|target| (*target).to_string()));
+    words.extend(redirects.iter().map(|redirect| (*redirect).to_string()));
+
+    // 7. 구간 텍스트와 메모
+    let last = &segment.tokens[segment.tokens.len() - 1];
+    let text = format!(
+        "{}{}{}",
+        &command[segment.start..first.start],
+        words.join(" "),
+        &command[last.end..segment.end]
+    );
+    let note = if args.recursive {
+        "grep -r → rg (.gitignore·숨김 파일 제외)"
+    } else {
+        "grep → rg"
+    };
+    Some((text, note))
+}
+
+// 16. grep 긴 옵션 해석 -------------------------------------------------------
+// 값 받는 옵션은 rg 플래그로 바로 추가, 나머지는 짧은 플래그 문자열로 반환
+fn read_grep_long_option(long: &str, args: &mut GrepArgs) -> Option<String> {
+    // 1. 이름·값 분리
+    let (name, inline) = match long.split_once('=') {
+        Some((name, inline)) => (name, Some(inline)),
+        None => (long, None),
+    };
+
+    // 2. 파일 거르기 (--include → -g, --exclude·--exclude-dir → -g !)
+    let glob_prefix = match name {
+        "include" => Some(""),
+        "exclude" | "exclude-dir" => Some("!"),
+        _ => None,
+    };
+    if let Some(prefix) = glob_prefix {
+        let glob = inline.filter(|glob| !glob.is_empty() && !glob.contains('\''))?;
+        args.rg_flags.push(format!("-g '{prefix}{glob}'"));
+        return Some(String::new());
+    }
+
+    // 3. 최대 일치 수와 색상
+    if name == "max-count" {
+        let count = inline
+            .filter(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))?;
+        args.rg_flags.push(format!("-m {count}"));
+        return Some(String::new());
+    }
+    if matches!(name, "color" | "colour") && inline != Some("always") {
+        return Some(String::new());
+    }
+
+    // 4. 값 없는 긴 플래그
+    if inline.is_some() {
+        return None;
+    }
+    GREP_LONG_FLAGS
+        .iter()
+        .find(|(long_name, _)| *long_name == name)
+        .map(|(_, short)| short.to_string())
+}
+
+// 17. grep 짧은 플래그 해석 ---------------------------------------------------
+// 묶음(-rni)을 풀어 rg 플래그로 옮기고 다음 토큰 용도를 반환
+fn read_grep_short_option(cluster: &str, args: &mut GrepArgs) -> Option<GrepPending> {
+    // 1. 값 받는 플래그 위치 (그 뒤 글자는 값)
+    let split = cluster
+        .find(['A', 'B', 'C', 'm', 'e'])
+        .unwrap_or(cluster.len());
+    let (plain, valued) = cluster.split_at(split);
+
+    // 2. 값 없는 플래그
+    for flag in plain.chars() {
+        match flag {
+            'E' => args.syntax = GrepSyntax::Extended,
+            'F' => args.syntax = GrepSyntax::Fixed,
+            'G' => args.syntax = GrepSyntax::Basic,
+            'r' => args.recursive = true,
+            'R' => {
+                args.recursive = true;
+                args.rg_flags.push("-L".to_string());
+            }
+            'I' => {}
+            _ => {
+                let (_, mapped) = GREP_SHORT_FLAGS.iter().find(|(short, _)| *short == flag)?;
+                args.rg_flags.push((*mapped).to_string());
+            }
+        }
+    }
+
+    // 3. 값 받는 플래그 (붙은 숫자 또는 다음 토큰)
+    let mut valued_chars = valued.chars();
+    let Some(flag) = valued_chars.next() else {
+        return Some(GrepPending::Nothing);
+    };
+    let attached = valued_chars.as_str();
+    if flag == 'e' {
+        return attached.is_empty().then_some(GrepPending::Pattern);
+    }
+    if attached.is_empty() {
+        return Some(GrepPending::Count(flag));
+    }
+    if !attached.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    args.rg_flags.push(format!("-{flag} {attached}"));
+    Some(GrepPending::Nothing)
+}
+
+// 18. grep 패턴 변환 ----------------------------------------------------------
+// GNU BRE·ERE 를 rg 정규식으로, 뜻이 갈릴 수 있는 구문은 None
+fn translate_grep_pattern(raw: &str, value: &str, syntax: GrepSyntax) -> Option<String> {
+    // 1. 셸 변수 확장이 남은 패턴 거부 (실제 값 검사 불가)
+    let expands = raw.as_bytes().windows(2).any(|pair| {
+        pair[0] == b'$' && (pair[1].is_ascii_alphanumeric() || b"_@*#?!-".contains(&pair[1]))
+    });
+    if expands {
+        return None;
+    }
+    if syntax == GrepSyntax::Fixed {
+        return Some(raw.to_string());
+    }
+
+    // 2. 문자 순회 (대괄호 식 안은 그대로 복사)
+    let basic = syntax == GrepSyntax::Basic;
+    let chars: Vec<char> = value.chars().collect();
+    let mut pattern = String::with_capacity(value.len() + 8);
+    let mut class_start: Option<usize> = None;
+    let mut boundary = true;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        let next = chars.get(index + 1).copied().unwrap_or('\0');
+        let at_start = std::mem::replace(&mut boundary, false);
+        let at_end = index + 1 == chars.len()
+            || (next == '\\' && matches!(chars.get(index + 2), Some(')' | '|')));
+        match (class_start, ch) {
+            // 2-1. 대괄호 식 안 (rg 는 역슬래시·중첩·집합 연산을 해석)
+            (Some(_), '\\') => return None,
+            (Some(_), '&' | '~' | '-') if next == ch => return None,
+            (Some(_), '[') if next != ':' => return None,
+            (Some(_), '[') => {
+                let end = (index + 2..chars.len())
+                    .find(|&at| chars[at] == ':' && chars.get(at + 1) == Some(&']'))?;
+                pattern.extend(&chars[index..end + 2]);
+                index = end + 1;
+            }
+            (Some(start), ']') if index > start => {
+                class_start = None;
+                pattern.push(ch);
+            }
+            (Some(_), _) => pattern.push(ch),
+
+            // 2-2. 대괄호 식 시작 ([^] 뒤 첫 ] 는 글자)
+            (None, '[') => {
+                let skip = usize::from(next == '^');
+                pattern.extend(&chars[index..=index + skip]);
+                class_start = Some(index + 1 + skip);
+                index += skip;
+            }
+
+            // 2-3. 역슬래시 (BRE 연산자는 벗기고, 같은 뜻인 것만 유지)
+            (None, '\\') if basic && BRE_OPERATORS.contains(next) => {
+                pattern.push(next);
+                boundary = matches!(next, '(' | '|');
+                index += 1;
+            }
+            (None, '\\')
+                if GREP_CLASS_ESCAPES.contains(next)
+                    || (next.is_ascii_punctuation() && !GREP_ESCAPE_REJECT.contains(next)) =>
+            {
+                pattern.push(ch);
+                pattern.push(next);
+                index += 1;
+            }
+            (None, '\\') => return None,
+
+            // 2-4. BRE 글자 취급 연산자·위치 제한 앵커
+            (None, '*') if at_start => return None,
+            (None, '^') if basic && !at_start => return None,
+            (None, '$') if basic && !at_end => return None,
+            (None, c) if basic && BRE_OPERATORS.contains(c) => {
+                pattern.push('\\');
+                pattern.push(c);
+            }
+            (None, '(' | '|') => {
+                pattern.push(ch);
+                boundary = true;
+            }
+            (None, '^') => {
+                pattern.push(ch);
+                boundary = true;
+            }
+            (None, _) => pattern.push(ch),
+        }
+        index += 1;
+    }
+
+    // 3. 닫힘 검사와 인용
+    if class_start.is_some() {
+        return None;
+    }
+    if pattern == value {
+        return Some(raw.to_string());
+    }
+    let quoted = raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')));
+    if !quoted || pattern.contains('\'') {
+        return None;
+    }
+    Some(format!("'{pattern}'"))
+}
+
+// 19. 토큰 값 복원 ------------------------------------------------------------
 // 따옴표·역슬래시를 벗긴 bash 인자 값 (플래그 판정용)
 fn unquote_token(raw: &str) -> String {
     let mut value = String::with_capacity(raw.len());
@@ -469,7 +877,7 @@ mod tests {
             ),
             (
                 "cat file | grep x",
-                Some("bat --plain --paging=never file | grep x"),
+                Some("bat --plain --paging=never file | rg --path-separator // x"),
             ),
             (
                 "cd src && cat a.rs",
@@ -545,8 +953,181 @@ mod tests {
             ("git diff | head", None),
             ("git diff > p.patch", None),
             ("git status", None),
+            // grep → rg 변환
+            ("grep foo a.txt", Some("rg --path-separator // foo a.txt")),
+            (
+                "grep -n foo a.txt",
+                Some("rg --path-separator // -n foo a.txt"),
+            ),
+            (
+                "grep -rn foo src",
+                Some("rg --path-separator // -n foo src"),
+            ),
+            ("grep -rn foo", Some("rg --path-separator // -n foo .")),
+            ("grep -R foo src", Some("rg --path-separator // -L foo src")),
+            (
+                "grep -c foo a.txt",
+                Some("rg --path-separator // -c --include-zero foo a.txt"),
+            ),
+            (
+                "grep -il foo a b",
+                Some("rg --path-separator // -i -l -j1 foo a b"),
+            ),
+            (
+                "grep -h -s foo a b",
+                Some("rg --path-separator // --no-filename --no-messages -j1 foo a b"),
+            ),
+            (
+                "grep -L foo a b",
+                Some("rg --path-separator // --files-without-match -j1 foo a b"),
+            ),
+            (
+                "grep -A 3 foo a.txt",
+                Some("rg --path-separator // -A 3 foo a.txt"),
+            ),
+            (
+                "grep -B2 -n foo a.txt",
+                Some("rg --path-separator // -B 2 -n foo a.txt"),
+            ),
+            (
+                "grep -nC1 foo a.txt",
+                Some("rg --path-separator // -n -C 1 foo a.txt"),
+            ),
+            (
+                "grep -m 5 foo a.txt",
+                Some("rg --path-separator // -m 5 foo a.txt"),
+            ),
+            (
+                "grep --max-count=5 foo a.txt",
+                Some("rg --path-separator // -m 5 foo a.txt"),
+            ),
+            (
+                "grep --ignore-case foo a.txt",
+                Some("rg --path-separator // -i foo a.txt"),
+            ),
+            (
+                "grep -I --color=never foo a.txt",
+                Some("rg --path-separator // foo a.txt"),
+            ),
+            (
+                "grep -r --include=*.ts foo src",
+                Some("rg --path-separator // -g '*.ts' foo src"),
+            ),
+            (
+                "grep -rl foo --exclude-dir=node_modules .",
+                Some("rg --path-separator // -l -g '!node_modules' foo ."),
+            ),
+            (
+                "grep -e foo -e bar a.txt",
+                Some("rg --path-separator // -e foo -e bar a.txt"),
+            ),
+            (
+                "grep -- -foo a.txt",
+                Some("rg --path-separator // -- -foo a.txt"),
+            ),
+            (
+                "grep -E 'a|b' a.txt",
+                Some("rg --path-separator // 'a|b' a.txt"),
+            ),
+            (
+                "grep -E 'a\\|b' a.txt",
+                Some("rg --path-separator // 'a\\|b' a.txt"),
+            ),
+            (
+                "egrep 'x+' a.txt",
+                Some("rg --path-separator // 'x+' a.txt"),
+            ),
+            (
+                "grep -F 'a.b(' a.txt",
+                Some("rg --path-separator // -F 'a.b(' a.txt"),
+            ),
+            (
+                "fgrep a.b a.txt",
+                Some("rg --path-separator // -F a.b a.txt"),
+            ),
+            (
+                "grep 'a\\|b' a.txt",
+                Some("rg --path-separator // 'a|b' a.txt"),
+            ),
+            (
+                "grep \"a\\|b\" a.txt",
+                Some("rg --path-separator // 'a|b' a.txt"),
+            ),
+            (
+                "grep 'a(b)+' a.txt",
+                Some("rg --path-separator // 'a\\(b\\)\\+' a.txt"),
+            ),
+            (
+                "grep 'a\\{2\\}' a.txt",
+                Some("rg --path-separator // 'a{2}' a.txt"),
+            ),
+            (
+                "grep \"^\\(a\\|b\\)$\" a.txt",
+                Some("rg --path-separator // --crlf '^(a|b)$' a.txt"),
+            ),
+            (
+                "grep \"end$\" a.txt",
+                Some("rg --path-separator // --crlf \"end$\" a.txt"),
+            ),
+            ("grep 'end$' a.txt", None),
+            (
+                "grep '\\bfoo\\.rs' a.txt",
+                Some("rg --path-separator // '\\bfoo\\.rs' a.txt"),
+            ),
+            (
+                "grep '[^[:space:]]\\+' a.txt",
+                Some("rg --path-separator // '[^[:space:]]+' a.txt"),
+            ),
+            (
+                "grep '[]a|]' a.txt",
+                Some("rg --path-separator // '[]a|]' a.txt"),
+            ),
+            (
+                "grep '[^(]x' a.txt",
+                Some("rg --path-separator // '[^(]x' a.txt"),
+            ),
+            ("echo x | grep x", Some("echo x | rg --path-separator // x")),
+            ("grep x < in.txt", Some("rg --path-separator // x < in.txt")),
+            (
+                "grep foo a.txt 2>/dev/null",
+                Some("rg --path-separator // foo a.txt 2>/dev/null"),
+            ),
+            (
+                "grep foo a.txt 2> /dev/null",
+                Some("rg --path-separator // foo a.txt 2> /dev/null"),
+            ),
+            (
+                "cat a | grep -P x",
+                Some("bat --plain --paging=never a | grep -P x"),
+            ),
+            // grep 유지 (같은 뜻으로 옮길 수 없음)
+            ("grep foo", None),
+            ("grep -P 'x' a", None),
+            ("grep -f pats a", None),
+            ("grep -z x a", None),
+            ("grep -A x foo a", None),
+            ("grep -e", None),
+            ("grep -efoo a", None),
+            ("grep --include *.ts -r x", None),
+            ("grep --regexp=x a", None),
+            ("grep --color=always x a", None),
+            ("grep '\\<foo\\>' a", None),
+            ("grep '\\(a\\)\\1' a", None),
+            ("grep '\\d' a", None),
+            ("grep foo\\|bar a", None),
+            ("grep \"$x\" a", None),
+            ("grep 'a^b' a", None),
+            ("grep 'a$b' a", None),
+            ("grep '*x' a", None),
+            ("grep '^*x' a", None),
+            ("grep '[\\]' a", None),
+            ("grep '[a[b]' a", None),
+            ("grep '[a&&b]' a", None),
+            ("grep '[ab' a", None),
+            ("grep \"it's(\" a", None),
+            ("/usr/bin/grep x a", None),
+            ("xargs grep x", None),
             // 건드리지 않는 명령
-            ("grep foo a.txt", None),
             ("find . -name x", None),
             ("du -sh .", None),
             ("bat --plain a.txt", None),
@@ -640,6 +1221,8 @@ mod tests {
             "eza -la",
             "git diff HEAD",
             "cd x && cat y",
+            "grep -rn 'a\\|b' src",
+            "grep -E -c 'x+' a",
         ];
         for input in inputs {
             let first = rewrite_bash_command(input).expect("변환 기대");
