@@ -18,7 +18,7 @@
     - Estimates cost per model from a built-in rate table (cache writes priced separately for the 5-minute and 1-hour cache) that `[pricing.models]` in `config.toml` can override.
     - Shows the official 5-hour and 7-day plan limits, context use, and the prompt cache timer from the status line, and offers a limit check for scripts (`status --once`).
     - Rewrites legacy CLI calls in Bash hooks (`cat`, `ls`, `git diff`, `grep`) before your guard denies them, then lets the guard re-check the final command.
-    - Copes with forced Modern Standby: while Claude Code is active it asks Windows to postpone system sleep (the screen-off and lock policy stays untouched), records each standby gap, and tells the agent after resume that a failure overlapping a gap is environmental.
+    - Copes with forced Modern Standby: while Claude Code is active it asks Windows to postpone system sleep (the screen-off and lock policy stays untouched) and records each standby gap.
 5. **Highlights**
     - One binary with a bundled SQLite (WAL); no Node, Python, or database server.
     - Four localhost ports: admin `47330`, OTLP `47331`, gateway `47332` (on by default), hooks `47333`.
@@ -165,16 +165,7 @@ claude-monitor tui
 "allowedHttpHookUrls": ["http://127.0.0.1:47333/hook/*"]
 ```
 
-6. **Standby hint hooks (optional)**
-    - Add one entry to each of the `hooks.PostToolUseFailure` and `hooks.UserPromptSubmit` arrays, beside the entries already there.
-    - Keep `onFailure` at `continue`: the route only adds context, so a stopped `serve` must not block a prompt or a tool result.
-    - Without these entries the standby gaps are still recorded and shown in `GET /api/power`, but the agent receives no hint.
-
-```json
-{"hooks":[{"type":"http","url":"http://127.0.0.1:47333/hook/standby-hint","timeout":5,"onFailure":"continue"}]}
-```
-
-7. **Status line (optional)**
+6. **Status line (optional)**
     - Register `claude-monitor statusline` as the `statusLine` command so the dashboard and `status --once` get the plan limits, context use, and prompt cache state.
     - It reads Claude Code's statusLine JSON on stdin, sends only the limit, context, and cache numbers (plus the session id, model, and session cost) to `/hook/statusline` within a budget of about 250 ms, and prints a short line such as `5h 42% | 7d 18% | ctx 63%` with only the values that exist.
     - A stopped `serve` or a failed send never delays or breaks the line.
@@ -184,7 +175,7 @@ claude-monitor tui
 "statusLine": {"type": "command", "command": "claude-monitor statusline"}
 ```
 
-8. **Wrap an existing status line (optional)**
+7. **Wrap an existing status line (optional)**
     - `--wrap` runs your own statusLine command after `--`, hands it the same stdin, and passes its output through unchanged; the exit code is the wrapped command's.
     - `--append` adds the `claude-monitor` line on a new line after the wrapped output.
     - When the wrapped command cannot start, the error goes to stderr and the `claude-monitor` line is printed instead.
@@ -462,21 +453,15 @@ cargo uninstall claude-monitor
 ### 4. Hooks 47333
 
 1. **Routes**
-    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/standby-hint`, `POST /hook/statusline`, and `GET /health`.
-2. **Standby hint route**
-    - It reads only `hook_event_name`, `session_id`, and `duration_ms` from the payload.
-    - For `PostToolUseFailure` with `duration_ms`, it answers with `additionalContext` when a standby gap overlaps the tool run, on every such failure.
-    - For `UserPromptSubmit`, it answers with `additionalContext` for gaps that ended within `power.hint_window_secs` and began while Claude Code was active (a gateway request, hook call, or open stream within `power.awake_grace_secs` before the standby), once per session and gap.
-    - A failure without `duration_ms` follows the prompt rule but gets a conditional hint: treat the failure as standby-caused only when the error is a timeout or a dropped connection.
-    - Any other event, an unreadable body, `power.enabled = false`, or no matching gap returns `{}`; the call is recorded with route `standby-hint`, and the guard label `standby-hint` marks an answer that carried a hint.
-3. **Statusline route**
+    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/statusline`, and `GET /health`.
+2. **Statusline route**
     - It takes the metrics JSON that `claude-monitor statusline` extracted (limits, context, cache, session cost) and stores a snapshot only when a value changed or at least 60 seconds passed since the previous snapshot of that session.
     - It answers `{}`; a body that is not a JSON object, or has an oversized text field, gets `400`; the call is not recorded as a hook event.
-4. **Relay route**
+3. **Relay route**
     - `{route}` is `a-z`, `0-9`, and `-` only.
     - The request is forwarded unchanged to `{hooks.relay_target}/hook/{route}`, and the upstream status and body come back as they are.
     - The verdict, guard label, and duration are recorded; an unreachable upstream returns `502`.
-5. **Body limit**
+4. **Body limit**
     - 16 MiB per request.
 
 ### 5. Common Rules
@@ -597,7 +582,7 @@ cargo uninstall claude-monitor
     - `report.language` (`"ko"` or `"en"`, default `"en"`) sets the language of the daily and weekly report text.
     - `[pricing.models."<prefix>"]` overrides the cost estimate rates (see Cost Estimate); it is commented out in the block below and is read when a command starts.
     - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (`SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, never `ES_DISPLAY_REQUIRED`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`.
-    - A wall-clock jump larger than `power.gap_threshold_secs` between two monitor ticks is recorded as a standby gap; `power.hint_window_secs` is how long after a gap a prompt still gets the hint.
+    - A wall-clock jump larger than `power.gap_threshold_secs` between two monitor ticks is recorded as a standby gap.
 
 ```toml
 # data_dir = "C:/Users/<user>/.config/claude-monitor"
@@ -637,7 +622,6 @@ enabled = true
 keep_awake = true
 awake_grace_secs = 600
 gap_threshold_secs = 60
-hint_window_secs = 1800
 
 # [pricing.models."opus-5-5"]
 # input = 4.0
@@ -740,8 +724,7 @@ cargo fmt --check
     - `GET` endpoints on the admin port need no token; they return metadata only, behind the Host and Origin checks.
 9. **Standby**
     - Whether Windows honors the system-required request when a policy turns the screen off on a Modern Standby (S0) machine is unverified; when a gap is recorded while the request was held, the notice and `serve.log` say `절전 유예 중`, which shows that the request did not prevent standby.
-    - The gap ledger is saved (the newest 1000 gaps) and the last 32 are reloaded when `serve` restarts; the record of which sessions already got a hint is not saved, so after a restart a session may get one repeat hint.
-    - A long background job that makes no gateway request or hook call for `power.awake_grace_secs` before the standby counts as idle, so prompts after that gap get no hint.
+    - The gap ledger is saved (the newest 1000 gaps) and the last 32 are reloaded when `serve` restarts.
     - A wall-clock step forward of more than `power.gap_threshold_secs` (manual or NTP correction) is recorded as a gap; a step backward ends the sleep postponement until the next activity.
     - A gap is seen only when the whole process is paused; a network drop without standby is not detected.
 10. **Status line**

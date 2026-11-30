@@ -59,7 +59,6 @@ claude-monitor/
 │   │   ├── chain.rs : pretool-chain decision, guard answer synthesis, fail-closed
 │   │   ├── rewrite.rs : conservative Bash rewrite (cat, ls, eza, git diff, grep)
 │   │   ├── relay.rs : instrumented relay of other hook routes
-│   │   ├── standby.rs : standby hint route, additionalContext answer for tool failures and prompts
 │   │   ├── statusline.rs : statusline route: validate the posted metrics, add the server timestamp, store a limit snapshot, no hook event row
 │   │   ├── upstream.rs : keep-alive HTTP client to the guard with a deadline
 │   │   ├── record.rs : counters, live event, off-path store write
@@ -86,8 +85,8 @@ claude-monitor/
 │   │   ├── doctor.rs : data directory, ports, relay target, hook registration, allowed URL, telemetry, gateway, projects folder checks
 │   │   └── tests.rs : inventory and doctor tests on fixture Claude homes
 │   ├── power/
-│   │   ├── mod.rs : standby monitor thread, sleep postponement (direct Win32 declaration), gap ledger restored from the store at start (re-reading the stored max id before the next gap when that failed) and saved on a separate thread, hint text
-│   │   └── tests.rs : gap detection, hold and release, hint selection, hook answer tests
+│   │   ├── mod.rs : standby monitor thread, sleep postponement (direct Win32 declaration), gap ledger restored from the store at start (re-reading the stored max id before the next gap when that failed) and saved on a separate thread
+│   │   └── tests.rs : gap detection, hold and release, gap save and restore tests
 │   └── tui/
 │       ├── mod.rs : terminal setup and restore, redraw-on-change event loop (calls AppState::tick and shortens the wait to the press deadline), state load at start, today follows the clock across midnight, SaveState queues a write on the state writer thread owned by the terminal guard, command dispatch, resize cancels a card move
 │       ├── state.rs : tabs, card focus, layout and scroll, window, display language, press and move state, panel data, key handling (Shift+arrow, l, L), selection kept across snapshots
@@ -172,7 +171,7 @@ claude-monitor/
     - SQLite access, indexing, report generation, and port probes run through `spawn_blocking`.
     - A hook event is written to the store off the response path, and the gateway tap writes its row when the response body is dropped.
 5. **Shared state**
-    - `AppContext` holds the configuration, the store, the live-event broadcast sender (capacity 1024), atomic live counters, the start time, the admin token, and the `PowerState` (hold flag, last tick time, and the in-memory gap ledger of up to 32 gaps and 512 notified session and gap pairs).
+    - `AppContext` holds the configuration, the store, the live-event broadcast sender (capacity 1024), atomic live counters, the start time, the admin token, and the `PowerState` (hold flag and the in-memory gap ledger of up to 32 gaps).
 6. **Indexer cadence**
     - The indexer polls every `indexer.interval_secs` (30 s) on a blocking thread; its first run emits no live events.
     - The report scheduler waits for the first indexer run (polling every 2 s, up to 10 minutes, a warn notice on timeout) and then regenerates yesterday's report, replacing a stored one.
@@ -240,16 +239,12 @@ flowchart LR
     - A cumulative sum becomes a delta through a tracker kept in process memory: the first sample of a series is only a baseline, and a decrease counts as a reset; a restart of `serve` starts the baselines again.
 4. **Hook path**
     - Claude Code posts the PreToolUse payload to `/hook/pretool-chain`; the next diagram shows the decision.
-    - Claude Code posts PostToolUseFailure and UserPromptSubmit payloads to `/hook/standby-hint` when the user registers it; the route reads the in-memory gap ledger and writes one hook event row.
 5. **Standby path**
     - Each tick compares the wall clock with the previous tick; a jump over `power.gap_threshold_secs` is a gap, because the whole process was paused by Modern Standby or sleep.
     - The activity mark is the sum of the gateway request and hook call counters; a changed mark or an open gateway stream keeps the postponement for `power.awake_grace_secs`.
     - Each gap stores `active`, whether the previous tick was within `power.awake_grace_secs` of activity; a step backward of the wall clock counts as no activity.
-    - A failure hint covers gaps overlapping the tool run (`duration_ms` plus one tick) whatever `active` says; a prompt hint, and the conditional hint for a failure without `duration_ms`, cover `active` gaps ended within `power.hint_window_secs`, once per session and gap start time.
-    - When the monitor has not ticked for longer than the threshold, the hint route treats the time since the last tick as a pending gap with the last tick's `active`; it shares the start time of the gap recorded later, so one standby never produces two prompt hints.
-    - The monitor records a gap before it stores the new tick time, so a hook arriving in between still sees either the pending or the recorded gap.
-    - A drop guard on the `cm-power` thread sets the last tick time to 0 and sends a warn notice when the thread ends, so a dead monitor never turns into a permanent pending gap.
-    - Each recorded gap is also saved to `standby_gaps` (the newest 1000 kept), and the newest gaps are loaded back into the ledger at start, so a restart keeps the hint history.
+    - A drop guard on the `cm-power` thread clears the hold flag and sends a warn notice when the thread ends.
+    - Each recorded gap is also saved to `standby_gaps` (the newest 1000 kept), and the newest gaps are loaded back into the ledger at start.
 6. **Gateway path**
     - A tap around the response body records timing and token usage when the body ends or is dropped, including on abort.
     - Only `POST /v1/messages` is tapped; the first `content_block_delta` event marks the first token.
@@ -458,7 +453,6 @@ sequenceDiagram
 9. **OS power request**
     - The standby monitor's only OS import is `kernel32!SetThreadExecutionState`, called with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` or `ES_CONTINUOUS`; `ES_DISPLAY_REQUIRED` is never set, so the screen-off and lock policy keeps working.
     - The dashboard declares its own window and console-font calls in `tui/win_ctrl.rs` (`user32`, `kernel32`); they touch only the terminal window that runs the dashboard.
-    - The standby hint route reads `hook_event_name`, `session_id`, and `duration_ms` only; the error text, tool input, and prompt text are never read into a stored value or a log.
 10. **Privacy filters**
     - The statusline command picks fields by fixed path; `transcript_path`, `cwd`, workspace, session name, PR, and worktree values are never read, posted, or stored.
     - A transcript row keeps only the last folder name of `cwd` and the git branch name, never a full path.

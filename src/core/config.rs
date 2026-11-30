@@ -100,7 +100,6 @@ pub struct PowerConfig {
     pub keep_awake: bool,
     pub awake_grace_secs: u64,
     pub gap_threshold_secs: u64,
-    pub hint_window_secs: u64,
 }
 
 // 7-1. 단가 덮어쓰기 설정 -----------------------------------------------------
@@ -206,7 +205,6 @@ impl Default for PowerConfig {
             keep_awake: true,
             awake_grace_secs: 600,
             gap_threshold_secs: 60,
-            hint_window_secs: 1800,
         }
     }
 }

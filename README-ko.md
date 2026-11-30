@@ -18,7 +18,7 @@
     - 내장 모델별 요금표(캐시 쓰기는 5분·1시간 단가를 따로 적용)로 비용을 추정하며, `config.toml`의 `[pricing.models]`로 덮어쓸 수 있음
     - 상태 줄에서 받은 공식 5시간·7일 플랜 한도, 컨텍스트 사용량, 프롬프트 캐시 타이머를 보여 주고, 스크립트용 한도 점검(`status --once`)을 제공
     - Bash 훅의 구형 CLI 호출(`cat`, `ls`, `git diff`)을 가드가 거부하기 전에 재작성하고, 최종 명령은 가드가 다시 검사
-    - 강제 최신 대기 대응: Claude Code가 작업 중인 동안 Windows에 시스템 절전 유예를 요청하고(화면 끄기·잠금 정책은 그대로), 대기 구간을 기록하며, 복귀 뒤 대기 구간에 걸친 실패는 환경 원인이라고 에이전트에게 알림
+    - 강제 최신 대기 대응: Claude Code가 작업 중인 동안 Windows에 시스템 절전 유예를 요청하고(화면 끄기·잠금 정책은 그대로) 대기 구간을 기록
 5. **특징**
     - 내장 SQLite(WAL)를 쓰는 단일 실행 파일이며 Node, Python, 데이터베이스 서버가 필요 없음
     - localhost 포트 4개: 관리 `47330`, OTLP `47331`, 게이트웨이 `47332`(기본 켜짐), 훅 `47333`
@@ -165,16 +165,7 @@ claude-monitor tui
 "allowedHttpHookUrls": ["http://127.0.0.1:47333/hook/*"]
 ```
 
-6. **대기 안내 훅(선택)**
-    - `hooks.PostToolUseFailure`와 `hooks.UserPromptSubmit` 배열에 기존 항목과 나란히 아래 항목을 하나씩 추가함
-    - `onFailure`는 `continue`로 둠: 이 경로는 문맥만 더하므로 `serve`가 멈춰도 프롬프트나 도구 결과를 막으면 안 됨
-    - 항목이 없어도 대기 구간은 기록되고 `GET /api/power`로 보이지만, 에이전트에게 안내는 가지 않음
-
-```json
-{"hooks":[{"type":"http","url":"http://127.0.0.1:47333/hook/standby-hint","timeout":5,"onFailure":"continue"}]}
-```
-
-7. **상태 줄(선택)**
+6. **상태 줄(선택)**
     - `claude-monitor statusline`을 `statusLine` 명령으로 등록하면 대시보드와 `status --once`가 플랜 한도, 컨텍스트 사용량, 프롬프트 캐시 상태를 받음
     - stdin으로 Claude Code의 statusLine JSON을 읽어 한도·컨텍스트·캐시 수치(와 세션 id, 모델, 세션 비용)만 약 250 ms 예산 안에 `/hook/statusline`으로 보내고, 있는 값만 담은 `5h 42% | 7d 18% | ctx 63%` 같은 짧은 한 줄을 출력
     - `serve`가 꺼져 있거나 전송에 실패해도 이 한 줄은 늦어지거나 깨지지 않음
@@ -184,7 +175,7 @@ claude-monitor tui
 "statusLine": {"type": "command", "command": "claude-monitor statusline"}
 ```
 
-8. **기존 상태 줄 감싸기(선택)**
+7. **기존 상태 줄 감싸기(선택)**
     - `--wrap`은 `--` 뒤의 기존 statusLine 명령을 같은 stdin으로 실행하고 출력을 그대로 통과시키며, 종료 코드는 감싼 명령의 것
     - `--append`는 감싼 출력 뒤에 `claude-monitor` 한 줄을 새 줄로 덧붙임
     - 감싼 명령을 실행하지 못하면 오류는 stderr로 나가고 대신 `claude-monitor` 한 줄을 출력
@@ -462,21 +453,15 @@ cargo uninstall claude-monitor
 ### 4. 훅 47333
 
 1. **경로**
-    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/standby-hint`, `POST /hook/statusline`, `GET /health`
-2. **대기 안내 경로**
-    - 페이로드에서 `hook_event_name`, `session_id`, `duration_ms`만 읽음
-    - `duration_ms`가 있는 `PostToolUseFailure`는 대기 구간이 도구 실행과 겹치면 모든 해당 실패에 `additionalContext`로 응답
-    - `UserPromptSubmit`은 `power.hint_window_secs` 안에 끝났고 Claude Code가 작업 중일 때(대기 전 `power.awake_grace_secs` 안의 게이트웨이 요청, 훅 호출, 열린 스트림) 시작된 구간에 대해 세션·구간마다 한 번 `additionalContext`로 응답
-    - `duration_ms`가 없는 실패는 프롬프트 규칙을 따르되 조건부 안내를 받음: 오류가 시간 초과나 연결 끊김일 때만 대기 때문이라고 봄
-    - 그 밖의 이벤트, 읽을 수 없는 본문, `power.enabled = false`, 맞는 구간 없음은 `{}`를 반환하며, 호출은 route `standby-hint`로 기록되고 안내를 담은 응답은 가드 라벨 `standby-hint`로 표시
-3. **상태 줄 경로**
+    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/statusline`, `GET /health`
+2. **상태 줄 경로**
     - `claude-monitor statusline`이 뽑은 지표 JSON(한도, 컨텍스트, 캐시, 세션 비용)을 받아, 값이 바뀌었거나 그 세션의 직전 스냅샷 이후 60초 이상 지났을 때만 스냅샷을 저장
     - `{}`로 응답하며, JSON 객체가 아니거나 문자열 필드가 너무 긴 본문은 `400`이고 훅 이벤트로는 기록하지 않음
-4. **중계 경로**
+3. **중계 경로**
     - `{route}`는 `a-z`, `0-9`, `-`만 허용
     - 요청을 `{hooks.relay_target}/hook/{route}`로 그대로 전달하고 상류의 상태와 본문을 그대로 돌려줌
     - 판정, 가드 라벨, 소요 시간을 기록하며 상류에 닿지 못하면 `502`
-5. **본문 상한**
+4. **본문 상한**
     - 요청당 16 MiB
 
 ### 5. 공통 규칙
@@ -591,7 +576,7 @@ cargo uninstall claude-monitor
     - `report.language`(`"ko"` 또는 `"en"`, 기본 `"en"`)는 일일·주간 리포트 본문의 언어를 정함
     - `[pricing.models."<접두어>"]`는 비용 추정 단가를 덮어쓰며(비용 추정 절 참고), 아래 블록에서는 주석 처리되어 있고 명령이 시작될 때 읽음
     - `power.enabled`는 대기 감시 스레드를 시작하며, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있는 동안 Windows에 시스템 절전 유예를 요청(`SetThreadExecutionState`의 `ES_SYSTEM_REQUIRED`, `ES_DISPLAY_REQUIRED`는 쓰지 않음)
-    - 감시 주기 두 번 사이에 벽시계가 `power.gap_threshold_secs`보다 크게 도약하면 대기 구간으로 기록하며, `power.hint_window_secs`는 구간이 끝난 뒤 프롬프트가 안내를 받는 시간
+    - 감시 주기 두 번 사이에 벽시계가 `power.gap_threshold_secs`보다 크게 도약하면 대기 구간으로 기록
 
 ```toml
 # data_dir = "C:/Users/<user>/.config/claude-monitor"
@@ -631,7 +616,6 @@ enabled = true
 keep_awake = true
 awake_grace_secs = 600
 gap_threshold_secs = 60
-hint_window_secs = 1800
 
 # [pricing.models."opus-5-5"]
 # input = 4.0
@@ -734,8 +718,7 @@ cargo fmt --check
     - 관리 포트의 `GET` 엔드포인트는 토큰이 필요 없으며, 메타데이터만 반환하고 Host·Origin 검사를 거침
 9. **대기**
     - 정책으로 화면이 꺼지는 최신 대기(S0) PC에서 Windows가 시스템 필요 요청을 지키는지는 미확인: 요청을 유지하던 중 대기 구간이 기록되면 알림과 `serve.log`에 `절전 유예 중`이 표시되며, 이는 요청이 대기를 막지 못했다는 뜻
-    - 대기 구간 기록은 저장되고(최신 1000건) `serve`를 다시 시작하면 마지막 32건을 불러오며, 어떤 세션이 이미 안내를 받았는지는 저장되지 않으므로 재시작 뒤 세션이 안내를 한 번 더 받을 수 있음
-    - 대기 전 `power.awake_grace_secs` 동안 게이트웨이 요청이나 훅 호출이 없는 긴 배경 작업은 유휴로 보므로, 그 구간 뒤의 프롬프트는 안내를 받지 못함
+    - 대기 구간 기록은 저장되고(최신 1000건) `serve`를 다시 시작하면 마지막 32건을 불러옴
     - 벽시계가 `power.gap_threshold_secs`보다 크게 앞으로 도약하면(수동이나 NTP 보정) 대기 구간으로 기록되고, 뒤로 도약하면 다음 활동까지 절전 유예가 끝남
     - 대기 구간은 프로세스 전체가 멈췄을 때만 보이며, 대기 없는 네트워크 끊김은 감지하지 못함
 10. **상태 줄**

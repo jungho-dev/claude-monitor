@@ -1,5 +1,5 @@
 //! power/mod.rs
-//! 최신 대기 대응: 작업 중 절전 유예 요청, 대기 구간 감지, 복귀 안내 문구.
+//! 최신 대기 대응: 작업 중 절전 유예 요청, 대기 구간 감지.
 
 #[cfg(test)]
 mod tests;
@@ -8,18 +8,17 @@ use crate::core::config::PowerConfig;
 use crate::core::context::AppContext;
 use crate::core::model::LiveEvent;
 use crate::store::Store;
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 pub const TICK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_KEPT_GAPS: usize = 32;
-const MAX_NOTIFIED_PAIRS: usize = 512;
 
 // 1. Win32 FFI 선언 -----------------------------------------------------------
 #[cfg(windows)]
@@ -42,14 +41,7 @@ pub struct StandbyGap {
     pub active: bool,
 }
 
-// 3. 안내 대상 훅 -------------------------------------------------------------
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HintEvent {
-    ToolFailure { duration_ms: Option<i64> },
-    PromptSubmit,
-}
-
-// 4. 감시 주기 판정 -----------------------------------------------------------
+// 3. 감시 주기 판정 -----------------------------------------------------------
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickOutcome {
     pub gap: Option<StandbyGap>,
@@ -105,12 +97,10 @@ impl MonitorTick {
     }
 }
 
-// 5. 전원 상태 ----------------------------------------------------------------
+// 4. 전원 상태 ----------------------------------------------------------------
 #[derive(Debug, Default)]
 pub struct PowerState {
     pub holding: AtomicBool,
-    pub last_tick_ms: AtomicI64,
-    pub last_active: AtomicBool,
     ledger: Mutex<GapLedger>,
 }
 
@@ -118,7 +108,6 @@ pub struct PowerState {
 struct GapLedger {
     gaps: VecDeque<StandbyGap>,
     next_id: u64,
-    notified: VecDeque<(String, i64)>,
     // 저장소의 최대 번호를 읽어 next_id 를 맞촘는지 (복원 실패 시 false)
     synced: bool,
 }
@@ -175,120 +164,9 @@ impl PowerState {
             .unwrap_or_else(|poison| poison.into_inner());
         ledger.gaps.iter().copied().collect()
     }
-
-    /// 대기 구간이 걸친 실패·복귀 직후 프롬프트에 붙일 안내 문구.
-    pub fn build_standby_hint(
-        &self,
-        session_id: &str,
-        event: HintEvent,
-        now_ms: i64,
-        config: &PowerConfig,
-    ) -> Option<String> {
-        // 1. 감시 스레드가 아직 깨어나지 않은 진행 중 구간
-        let threshold_ms =
-            i64::try_from(config.gap_threshold_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-        let last_tick_ms = self.last_tick_ms.load(Ordering::Relaxed);
-        let pending = (last_tick_ms > 0 && now_ms.saturating_sub(last_tick_ms) > threshold_ms)
-            .then_some(StandbyGap {
-                id: 0,
-                start_ms: last_tick_ms,
-                end_ms: now_ms,
-                active: self.last_active.load(Ordering::Relaxed),
-            });
-
-        // 2. 대상 구간 선택
-        let mut ledger = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let candidates: Vec<StandbyGap> = ledger.gaps.iter().copied().chain(pending).collect();
-        let selected: Vec<StandbyGap> = match event {
-            // 도구 실행 구간과 겹친 대기
-            HintEvent::ToolFailure {
-                duration_ms: Some(duration_ms),
-            } => {
-                let tick_ms = i64::try_from(TICK_INTERVAL.as_millis()).unwrap_or(0);
-                let started_ms = now_ms
-                    .saturating_sub(duration_ms.max(0))
-                    .saturating_sub(tick_ms);
-                candidates
-                    .into_iter()
-                    .filter(|gap| gap.end_ms >= started_ms && gap.start_ms <= now_ms)
-                    .collect()
-            }
-            // 활동 중 끊긴 최근 대기 (세션당 1회)
-            HintEvent::ToolFailure { duration_ms: None } | HintEvent::PromptSubmit => {
-                let window_ms =
-                    i64::try_from(config.hint_window_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-                let window_start_ms = now_ms.saturating_sub(window_ms);
-                let fresh: Vec<StandbyGap> = candidates
-                    .into_iter()
-                    .filter(|gap| gap.active && gap.end_ms >= window_start_ms)
-                    .filter(|gap| {
-                        !ledger.notified.iter().any(|(session, start_ms)| {
-                            session == session_id && *start_ms == gap.start_ms
-                        })
-                    })
-                    .collect();
-                for gap in &fresh {
-                    ledger
-                        .notified
-                        .push_back((session_id.to_string(), gap.start_ms));
-                }
-                while ledger.notified.len() > MAX_NOTIFIED_PAIRS {
-                    ledger.notified.pop_front();
-                }
-                fresh
-            }
-        };
-        drop(ledger);
-        if selected.is_empty() {
-            return None;
-        }
-
-        // 3. 구간 목록 문구 (현지 시각)
-        let clock = |ms: i64| {
-            DateTime::<Utc>::from_timestamp_millis(ms)
-                .map(|at| at.with_timezone(&Local).format("%H:%M:%S").to_string())
-                .unwrap_or_default()
-        };
-        let spans: Vec<String> = selected
-            .iter()
-            .map(|gap| {
-                let minutes = gap.end_ms.saturating_sub(gap.start_ms) / 60_000;
-                format!(
-                    "{}~{} ({minutes}분)",
-                    clock(gap.start_ms),
-                    clock(gap.end_ms)
-                )
-            })
-            .collect();
-        let span_text = spans.join(", ");
-        let hint = match event {
-            HintEvent::ToolFailure {
-                duration_ms: Some(_),
-            } => format!(
-                "[cm standby] 이 도구 실행 중 PC 가 최신 대기 모드였음: {span_text}. \
-                 이 실패는 환경 원인일 가능성이 높음. 접근 방식을 바꾸지 말고 남은 부분 결과를 \
-                 확인한 뒤 같은 단계를 한 번 다시 실행할 것."
-            ),
-            HintEvent::ToolFailure { duration_ms: None } => format!(
-                "[cm standby] 최근 PC 가 최신 대기 모드였음: {span_text}. \
-                 이 실패의 실행 시간은 알 수 없음. 오류가 시간 초과나 연결 끊김일 때만 대기 \
-                 원인으로 보고 같은 단계를 한 번 다시 실행하고, 그 밖의 오류는 평소대로 다룰 것."
-            ),
-            HintEvent::PromptSubmit => format!(
-                "[cm standby] 직전에 PC 가 최신 대기 모드였음: {span_text}. \
-                 이 구간에 걸친 도구 실행, API 요청, 서브에이전트는 시간 초과나 연결 끊김으로 \
-                 끝났을 수 있음. 진행 중이던 작업의 실제 상태를 먼저 확인하고, 대기로 끊긴 단계는 \
-                 같은 방법으로 다시 실행할 것."
-            ),
-        };
-        Some(hint)
-    }
 }
 
-// 6. 감시 스레드 --------------------------------------------------------------
+// 5. 감시 스레드 --------------------------------------------------------------
 /// `cm-power` 스레드 기동 (절전 유예 요청은 스레드 단위).
 pub fn spawn_power_monitor(ctx: Arc<AppContext>) -> io::Result<()> {
     // 직전 실행의 구간 복원 (실패해도 빈 목록으로 감시 시작)
@@ -320,7 +198,6 @@ pub fn spawn_power_monitor(ctx: Arc<AppContext>) -> io::Result<()> {
             };
             let _ = apply_execution_state(false);
             let started_ms = Utc::now().timestamp_millis();
-            power.last_tick_ms.store(started_ms, Ordering::Relaxed);
             let mut tick = MonitorTick {
                 last_wall_ms: started_ms,
                 last_activity_ms: i64::MIN,
@@ -333,7 +210,7 @@ pub fn spawn_power_monitor(ctx: Arc<AppContext>) -> io::Result<()> {
                 let streaming = counters.gateway_active_streams.load(Ordering::Relaxed) > 0;
                 let outcome = tick.advance_tick(now_ms, activity_mark(), streaming, config);
 
-                // 2. 대기 구간 기록·알림 (주기 시각보다 먼저 기록)
+                // 2. 대기 구간 기록·알림
                 if let Some(detected) = outcome.gap {
                     // 시작 복원 실패분은 번호를 정하기 전에 다시 복원 (실패하면 다음 구간에서 재시도)
                     if !power.sync_gap_ids(&ctx.store) {
@@ -372,8 +249,6 @@ pub fn spawn_power_monitor(ctx: Arc<AppContext>) -> io::Result<()> {
                         text,
                     });
                 }
-                power.last_active.store(outcome.active, Ordering::Relaxed);
-                power.last_tick_ms.store(now_ms, Ordering::Relaxed);
 
                 // 3. 절전 유예 전환
                 if outcome.hold != power.holding.load(Ordering::Relaxed) {
@@ -392,7 +267,7 @@ pub fn spawn_power_monitor(ctx: Arc<AppContext>) -> io::Result<()> {
         .map(|_| ())
 }
 
-// 6-1. 구간 저장 --------------------------------------------------------------
+// 5-1. 구간 저장 --------------------------------------------------------------
 /// 구간 한 건 저장 (실패는 알림만 남기고 감시 계속).
 pub fn persist_gap(ctx: &AppContext, gap: &StandbyGap) -> bool {
     let Err(err) = ctx.store.save_standby_gap(gap) else {
@@ -408,17 +283,15 @@ pub fn persist_gap(ctx: &AppContext, gap: &StandbyGap) -> bool {
     false
 }
 
-// 7. 감시 종료 표식 -----------------------------------------------------------
-// panic 종료 시 진행 중 구간 판정 중단 (멈춘 주기 시각의 거짓 안내 방지)
+// 6. 감시 종료 표식 -----------------------------------------------------------
+// panic 종료 시 절전 유예 표시 해제와 알림
 struct MonitorExitGuard<'a> {
     ctx: &'a AppContext,
 }
 
 impl Drop for MonitorExitGuard<'_> {
     fn drop(&mut self) {
-        let power = &self.ctx.power;
-        power.last_tick_ms.store(0, Ordering::Relaxed);
-        power.holding.store(false, Ordering::Relaxed);
+        self.ctx.power.holding.store(false, Ordering::Relaxed);
         let text = "cm-power 종료: 대기 감시 중단 (serve 계속)".to_string();
         let _ = writeln!(io::stderr(), "[cm] {text}");
         let _ = self.ctx.live_tx.send(LiveEvent::Notice {
@@ -429,7 +302,7 @@ impl Drop for MonitorExitGuard<'_> {
     }
 }
 
-// 8. 절전 유예 요청 -----------------------------------------------------------
+// 7. 절전 유예 요청 -----------------------------------------------------------
 /// 시스템 절전만 유예 (화면 꺼짐·잠금 정책 유지).
 fn apply_execution_state(hold: bool) -> bool {
     #[cfg(windows)]

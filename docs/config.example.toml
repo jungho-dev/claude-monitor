@@ -41,13 +41,12 @@ run_hour = 0
 # Report text language: "ko" or "en"
 language = "en"
 
-# Modern Standby handling (sleep postponement, standby gap detection, resume hints)
+# Modern Standby handling (sleep postponement, standby gap detection)
 [power]
 enabled = true
 keep_awake = true
 awake_grace_secs = 600
 gap_threshold_secs = 60
-hint_window_secs = 1800
 
 # Cost estimate rate overrides (USD per million tokens); built-in rates stay for every model not listed
 # The key is the model name without the claude- prefix and matches by prefix, so "opus-5-5" also covers claude-opus-5-5-20260101; the longest matching key wins and replaces the built-in rate of that model
