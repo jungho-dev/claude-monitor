@@ -26,7 +26,7 @@ pub struct ChainResult {
 }
 
 // 2. 체인 판정 ----------------------------------------------------------------
-/// 재작성 -> 가드 전달 -> 가드 판정 합성. 응답 본문과 기록용 요약 반환.
+/// 재작성 -> 가드 전달 -> 원본 판정 확인 -> 가드 판정 합성. 응답 본문과 기록용 요약 반환.
 pub async fn evaluate_pretool_chain(
     upstream: &UpstreamClient,
     hooks: &HookConfig,
@@ -165,7 +165,24 @@ pub async fn evaluate_pretool_chain(
         }
     };
 
-    // 6. 재작성 응답 합성 (가드가 내린 판정만 유지, 허용 신규 생성 금지)
+    // 6. 원본 명령 가드 판정 (원본이 거부였을 때만 절감 기록, 판정 불가는 지표만 비우고 진행)
+    let original_reply = upstream
+        .post_json_with_deadline(&url, Bytes::copy_from_slice(body), deadline)
+        .await;
+    let original_denied = match original_reply {
+        Ok((status, bytes)) if status.is_success() => serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|reply| {
+                reply
+                    .pointer("/hookSpecificOutput/permissionDecision")
+                    .and_then(Value::as_str)
+                    == Some("deny")
+                    || reply.get("decision").and_then(Value::as_str) == Some("block")
+            }),
+        _ => false,
+    };
+    let saved_ms = original_denied.then_some(DENY_ROUND_TRIP_MS);
+
+    // 7. 재작성 응답 합성 (가드가 내린 판정만 유지, 허용 신규 생성 금지)
     let mut root = guard_json;
     let mut specific = match root.remove("hookSpecificOutput") {
         Some(Value::Object(map)) => map,
@@ -221,7 +238,7 @@ pub async fn evaluate_pretool_chain(
         guard: String::new(),
         detail: rewrite_names,
         session_id,
-        saved_ms: Some(DENY_ROUND_TRIP_MS),
+        saved_ms,
     }
 }
 

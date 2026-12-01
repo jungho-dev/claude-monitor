@@ -3,7 +3,7 @@
 
 use crate::core::config::HookConfig;
 use crate::core::context::AppContext;
-use crate::core::model::HookOutcome;
+use crate::core::model::{DENY_ROUND_TRIP_MS, HookOutcome};
 use crate::hooks::chain::{
     FAIL_CLOSED_REASON, evaluate_pretool_chain, extract_guard_label, extract_legacy_names,
 };
@@ -150,7 +150,7 @@ async fn chain_allow_with_rewrite_returns_updated_input() {
     )
     .await;
     assert_eq!(result.outcome, HookOutcome::Rewrite);
-    assert_eq!(result.saved_ms, Some(4200));
+    assert_eq!(result.saved_ms, None);
     assert_eq!(result.detail, "cat");
     let body: Value = serde_json::from_slice(&result.body).expect("JSON");
     let specific = &body["hookSpecificOutput"];
@@ -406,7 +406,7 @@ async fn chain_no_decision_rewrite_omits_permission_decision() {
         )
         .await;
         assert_eq!(result.outcome, HookOutcome::Rewrite, "가드 {guard_body}");
-        assert_eq!(result.saved_ms, Some(4200));
+        assert_eq!(result.saved_ms, None);
         let body: Value = serde_json::from_slice(&result.body).expect("JSON");
         let specific = body["hookSpecificOutput"]
             .as_object()
@@ -450,7 +450,7 @@ async fn chain_ask_with_rewrite_keeps_ask_and_updated_input() {
     )
     .await;
     assert_eq!(result.outcome, HookOutcome::Rewrite);
-    assert_eq!(result.saved_ms, Some(4200));
+    assert_eq!(result.saved_ms, None);
     let body: Value = serde_json::from_slice(&result.body).expect("JSON");
     assert_eq!(body["systemMessage"], "유지");
     let specific = &body["hookSpecificOutput"];
@@ -524,6 +524,59 @@ async fn chain_defer_with_rewrite_rechecks_original_command() {
         "bat --plain --paging=never a.txt"
     );
     assert_eq!(second["tool_input"]["command"], "cat a.txt");
+}
+
+// 17-1. 원본 거부일 때만 절감 -------------------------------------------------
+#[tokio::test]
+async fn chain_rewrite_saves_only_when_original_is_denied() {
+    // 1. 재작성본 허용, 원본 거부 -> 절감 기록
+    let (port, received) = spawn_fake_guard(vec![
+        FakeReply {
+            status: 200,
+            body: CLI_GUARD_ALLOW.to_string(),
+            delay_ms: 0,
+        },
+        FakeReply {
+            status: 200,
+            body: CLI_GUARD_DENY.to_string(),
+            delay_ms: 0,
+        },
+    ])
+    .await;
+    let upstream = UpstreamClient::build_upstream_client();
+    let denied = evaluate_pretool_chain(
+        &upstream,
+        &hooks_for(port, true, 2000),
+        &bash_payload("cat a.txt"),
+    )
+    .await;
+    assert_eq!(denied.outcome, HookOutcome::Rewrite);
+    assert_eq!(denied.saved_ms, Some(DENY_ROUND_TRIP_MS));
+    let original_seen = received.lock().expect("잠금")[1].clone();
+    assert!(original_seen.contains("\"cat a.txt\""));
+
+    // 2. 원본 판정 불가 -> 재작성 유지, 절감 없음
+    let (port, _) = spawn_fake_guard(vec![
+        FakeReply {
+            status: 200,
+            body: CLI_GUARD_ALLOW.to_string(),
+            delay_ms: 0,
+        },
+        FakeReply {
+            status: 500,
+            body: "{}".to_string(),
+            delay_ms: 0,
+        },
+    ])
+    .await;
+    let unknown = evaluate_pretool_chain(
+        &upstream,
+        &hooks_for(port, true, 2000),
+        &bash_payload("cat a.txt"),
+    )
+    .await;
+    assert_eq!(unknown.outcome, HookOutcome::Rewrite);
+    assert_eq!(unknown.saved_ms, None);
 }
 
 // 18. 확인 요청 (재작성 없음) -------------------------------------------------
@@ -740,7 +793,7 @@ async fn hook_server_round_trip_records_events() {
     let counters = ctx.counters.snapshot_counters();
     assert_eq!(counters.hook_calls, 2);
     assert_eq!(counters.hook_rewrites, 1);
-    assert_eq!(counters.saved_ms, 4200);
+    assert_eq!(counters.saved_ms, 0);
 
     // 4. 정리 (DB 닫은 뒤 폴더 제거)
     server.abort();

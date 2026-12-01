@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-// 훅 거부 1회 모델 재왕복 (7일 실측 중앙값)
-pub const DENY_ROUND_TRIP_MS: i64 = 4200;
+// 훅 거부 1회 모델 재왕복 (cli-guard 거부 825건 뒤 다음 API 요청 소요 평균, 합계 추정용)
+pub const DENY_ROUND_TRIP_MS: i64 = 6900;
 
 // 1. 데이터 출처 --------------------------------------------------------------
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

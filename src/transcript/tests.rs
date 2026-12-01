@@ -5,7 +5,7 @@ use super::lines::{TranscriptLine, parse_denial_text};
 use super::test_support::prepare_fixture_workspace;
 use super::{index_transcripts_once, run_indexer_loop};
 use crate::core::context::{AppContext, LIVE_CHANNEL_CAPACITY, LiveCounters};
-use crate::core::model::LiveEvent;
+use crate::core::model::{DENY_ROUND_TRIP_MS, LiveEvent};
 use crate::power::PowerState;
 use chrono::Utc;
 use std::fs;
@@ -43,7 +43,7 @@ fn first_run_indexes_main_and_subagent_rows() {
     assert_eq!(overview.tool_calls, 5);
     assert_eq!(overview.tool_errors, 2);
     assert_eq!(overview.hook_denials, 2);
-    assert_eq!(overview.lost_ms_estimate, 8400);
+    assert_eq!(overview.lost_ms_estimate, 2 * DENY_ROUND_TRIP_MS);
 
     // 3. 에이전트 라벨·프로젝트·모델 대기
     let usage = workspace

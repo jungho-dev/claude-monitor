@@ -313,7 +313,7 @@ sequenceDiagram
 ```
 
 2. **Rules**
-    - The guard always sees the final command, never the original when a rewrite applied.
+    - The guard decides on the final command; when a rewrite is kept, cm then sends the original command once more only to set `saved_ms` (deny or block sets it, any other answer or a failed call leaves it empty and never changes the verdict).
     - cm never synthesizes a decision the guard did not give: an explicit allow keeps allow, no decision returns `updatedInput` without `permissionDecision`, and ask returns ask with `updatedInput`.
     - A guard answer that carries its own `updatedInput` wins over the rewrite.
     - A decision other than allow, ask, or deny (for example `defer`) on a rewritten command drops the rewrite and sends the original command to the guard again with the same deadline; that second answer is returned as it is, and a failed second call is fail-closed.
@@ -410,7 +410,7 @@ sequenceDiagram
     - `standby_gaps` replaces a row with the same id.
     - Attribution by skill, MCP server, plugin, agent, or model reads only `delta` points of `cost.usage` and `token.usage` with a non-empty name, and it is separate from the request totals above.
 6. **Estimates**
-    - Lost time is the denial count times 4200 ms, the 7-day median model round trip after a denial, and saved time is the sum of `saved_ms` of rewrites.
+    - Lost time is the denial count times 6900 ms, the measured mean next-request duration after 825 guard denials, and saved time is the sum of `saved_ms` of rewrites; a rewrite carries `saved_ms` only when a second guard call on the original command returns deny or block.
     - Cost is estimated per request from the token counters with a built-in per-model rate table: the longest model-name prefix wins, 5-minute and 1-hour cache writes have their own rates, and one model has a higher rate above a prompt-size threshold; an unknown model counts as zero.
     - Every rate in the table was confirmed against the official pricing page on 2026-11-19: `opus-4` (Opus 4 and 4.1) is 15 and 75 USD per million tokens, Opus 4.5 to 4.8 have their own 5 and 25 entries, and `sonnet-4` (Sonnet 4 and dated ids) is 3 and 15, all with the standard cache multipliers.
     - A row stored before the split exists carries only the cache-write total, which is priced as 5-minute writes.

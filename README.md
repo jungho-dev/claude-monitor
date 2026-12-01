@@ -486,7 +486,7 @@ cargo uninstall claude-monitor
     - Otherwise the guard's decision stands and cm never grants an allow the guard did not give; a rewritten command carries an `updatedInput` and an `additionalContext` note naming each conversion.
     - [ARCHITECTURE.md](ARCHITECTURE.md) lists every decision case.
 3. **Recorded fields**
-    - The outcome (`allow`, `deny`, `rewrite`, or `error`), the guard label, converted command names, duration, and an estimated saving of 4200 ms per rewrite.
+    - The outcome (`allow`, `deny`, `rewrite`, or `error`), the guard label, converted command names, duration, and an estimated saving of 6900 ms per rewrite only when the guard denies the original command (cm asks the guard about the original after the rewritten one; no answer means no saving).
 
 ### 2. Rewrite Rules
 
@@ -663,13 +663,12 @@ gap_threshold_secs = 60
 3. **Hook chain overhead**
     - `pretool-chain` added about 1.6 ms per Bash call over the guard alone: 3.6 ms against 2.0 ms on a reused connection.
 4. **Denials**
-    - The author's 7-day history showed 266 legacy-CLI guard denials, each costing a median 4.2 s extra model round trip.
-    - The rewrite rules cover `cat` and `ls` but not `grep`, so `grep` denials remain.
+    - The author's history (2026-11-10 to 2026-11-22) showed 825 legacy-CLI guard denials; the next model request took a median 4.1 s and a mean 6.9 s, so totals use the mean.
 5. **Network**
     - The round trip to the API is about 190 ms, which a local proxy cannot reduce.
 6. **Where the gain comes from**
     - The speed gain comes from avoided denials and avoided hook process spawns, not from network tricks.
-    - The dashboard's saved time is an estimate: rewrites multiplied by 4200 ms.
+    - The dashboard's saved time is an estimate: rewrites whose original command the guard denies, multiplied by 6900 ms; a guard that allows the original adds no saving.
     - The gateway exists to measure first byte and first token; its own added latency was not measured.
 
 ---
