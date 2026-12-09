@@ -580,6 +580,7 @@ cargo uninstall claude-monitor
     - `gateway.enabled` defaults to `true`; `false` leaves port `47332` untouched.
     - `gateway.upstream_timeout_secs` limits the wait for upstream response headers (504 on timeout); a streamed body has no deadline after the headers arrive. It must be at least 1.
     - `report.language` (`"ko"` or `"en"`, default `"en"`) sets the language of the daily and weekly report text.
+    - `hooks.rewrite_notice` (default `true`) adds the `[cm]` rewrite note to the hook's `additionalContext`; `false` sends the rewritten command without it and keeps only the guard's own context.
     - `[pricing.models."<prefix>"]` overrides the cost estimate rates (see Cost Estimate); it is commented out in the block below and is read when a command starts.
     - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (`SetThreadExecutionState` with `ES_SYSTEM_REQUIRED`, never `ES_DISPLAY_REQUIRED`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`.
     - A wall-clock jump larger than `power.gap_threshold_secs` between two monitor ticks is recorded as a standby gap.
@@ -603,6 +604,7 @@ upstream_timeout_secs = 900
 enabled = true
 relay_target = "http://127.0.0.1:47321"
 rewrite_enabled = true
+rewrite_notice = true
 guard_deadline_ms = 3000
 
 [indexer]

@@ -60,6 +60,7 @@ pub struct HookConfig {
     pub enabled: bool,
     pub relay_target: String,
     pub rewrite_enabled: bool,
+    pub rewrite_notice: bool,
     pub guard_deadline_ms: u64,
 }
 
@@ -171,6 +172,7 @@ impl Default for HookConfig {
             enabled: true,
             relay_target: "http://127.0.0.1:47321".to_string(),
             rewrite_enabled: true,
+            rewrite_notice: true,
             guard_deadline_ms: 3000,
         }
     }

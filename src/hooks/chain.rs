@@ -229,7 +229,9 @@ pub async fn evaluate_pretool_chain(
         }
     }
     specific.insert("updatedInput".to_string(), updated_input);
-    specific.insert("additionalContext".to_string(), Value::String(context));
+    if hooks.rewrite_notice {
+        specific.insert("additionalContext".to_string(), Value::String(context));
+    }
     root.insert("hookSpecificOutput".to_string(), Value::Object(specific));
     let body = serde_json::to_vec(&Value::Object(root)).unwrap_or_default();
     ChainResult {

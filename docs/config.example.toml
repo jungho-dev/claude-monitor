@@ -24,6 +24,8 @@ upstream_timeout_secs = 900
 enabled = true
 relay_target = "http://127.0.0.1:47321"
 rewrite_enabled = true
+# false: rewrite without the [cm] note in additionalContext
+rewrite_notice = true
 guard_deadline_ms = 3000
 
 # Session transcript index

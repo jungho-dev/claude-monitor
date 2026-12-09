@@ -574,6 +574,7 @@ cargo uninstall claude-monitor
     - `gateway.enabled`의 기본값은 `true`이며 `false`이면 포트 `47332`를 건드리지 않음
     - `gateway.upstream_timeout_secs`는 상류 응답 헤더 대기 시간을 제한하며(시간 초과 시 504), 헤더가 온 뒤 스트리밍 본문에는 시한이 없음. 1 이상이어야 함
     - `report.language`(`"ko"` 또는 `"en"`, 기본 `"en"`)는 일일·주간 리포트 본문의 언어를 정함
+    - `hooks.rewrite_notice`(기본 `true`)는 훅 `additionalContext`에 `[cm]` 변환 알림을 넣으며, `false`이면 변환된 명령만 보내고 가드가 준 문맥만 남김
     - `[pricing.models."<접두어>"]`는 비용 추정 단가를 덮어쓰며(비용 추정 절 참고), 아래 블록에서는 주석 처리되어 있고 명령이 시작될 때 읽음
     - `power.enabled`는 대기 감시 스레드를 시작하며, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있는 동안 Windows에 시스템 절전 유예를 요청(`SetThreadExecutionState`의 `ES_SYSTEM_REQUIRED`, `ES_DISPLAY_REQUIRED`는 쓰지 않음)
     - 감시 주기 두 번 사이에 벽시계가 `power.gap_threshold_secs`보다 크게 도약하면 대기 구간으로 기록
@@ -597,6 +598,7 @@ upstream_timeout_secs = 900
 enabled = true
 relay_target = "http://127.0.0.1:47321"
 rewrite_enabled = true
+rewrite_notice = true
 guard_deadline_ms = 3000
 
 [indexer]

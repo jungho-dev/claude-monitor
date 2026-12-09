@@ -93,6 +93,7 @@ fn hooks_for(port: u16, rewrite_enabled: bool, deadline_ms: u64) -> HookConfig {
         enabled: true,
         relay_target: format!("http://127.0.0.1:{port}"),
         rewrite_enabled,
+        rewrite_notice: true,
         guard_deadline_ms: deadline_ms,
     }
 }
@@ -909,4 +910,51 @@ async fn chain_defer_then_recheck_deny_keeps_deny() {
     assert_eq!(result.outcome, HookOutcome::Deny);
     assert_eq!(result.guard, "cli-guard");
     assert_eq!(&result.body[..], CLI_GUARD_DENY.as_bytes());
+}
+
+// 27. 변환 알림 끔 ------------------------------------------------------------
+#[tokio::test]
+async fn chain_rewrite_without_notice_keeps_only_guard_context() {
+    let guard_body = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": "가드 안내",
+        },
+    })
+    .to_string();
+    let (port, _) = spawn_fake_guard(vec![
+        FakeReply {
+            status: 200,
+            body: CLI_GUARD_ALLOW.to_string(),
+            delay_ms: 0,
+        },
+        FakeReply {
+            status: 200,
+            body: guard_body,
+            delay_ms: 0,
+        },
+    ])
+    .await;
+    let hooks = HookConfig {
+        rewrite_notice: false,
+        ..hooks_for(port, true, 2000)
+    };
+    let client = UpstreamClient::build_upstream_client();
+
+    // 가드 문맥 없음: 알림 키 자체가 없음
+    let plain = evaluate_pretool_chain(&client, &hooks, &bash_payload("cat README.md")).await;
+    assert_eq!(plain.outcome, HookOutcome::Rewrite);
+    let body: Value = serde_json::from_slice(&plain.body).expect("JSON");
+    let specific = &body["hookSpecificOutput"];
+    assert_eq!(
+        specific["updatedInput"]["command"],
+        "bat --plain --paging=never README.md"
+    );
+    assert!(specific.get("additionalContext").is_none());
+
+    // 가드 문맥 있음: 가드 문구만 그대로 남음
+    let guarded = evaluate_pretool_chain(&client, &hooks, &bash_payload("ls -la")).await;
+    assert_eq!(guarded.outcome, HookOutcome::Rewrite);
+    let body: Value = serde_json::from_slice(&guarded.body).expect("JSON");
+    assert_eq!(body["hookSpecificOutput"]["additionalContext"], "가드 안내");
 }
