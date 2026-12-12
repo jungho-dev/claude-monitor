@@ -2,7 +2,7 @@
 //! 배경 집계 수집과 설정·리포트·관리 요청 스레드 (UI 스레드는 I/O 없음, panic 은 패널 상태로 변환).
 
 use crate::core::config::{AppConfig, DB_FILE_NAME, ReportLanguage, TOKEN_FILE_NAME};
-use crate::core::model::LiveEvent;
+use crate::core::model::{LiveEvent, StatusSnapshot};
 use crate::inventory;
 use crate::net::admin;
 use crate::report;
@@ -10,19 +10,22 @@ use crate::serve::BUILD_ID;
 use crate::store::Store;
 use crate::store::metrics::{AttributionDimension, MetricAttributionRow};
 use crate::store::query::{
-    AgentStatsRow, CacheBreakRow, HookStatRow, ModelStatsRow, ProjectStatsRow, SkillStatsRow,
-    ToolLatencyRow,
+    AgentStatsRow, CacheBreakRow, HookStatRow, MinuteBucket, ModelStatsRow, OverviewStats,
+    ProjectStatsRow, SkillStatsRow, ToolLatencyRow,
 };
 use crate::tui::format::fit_display;
 use crate::tui::i18n::Failure;
 use crate::tui::state::{
-    ATTRIBUTION_DIMENSIONS, DashboardSnapshot, DbState, LimitsData, Panel, UiMessage, WindowKind,
+    ATTRIBUTION_DIMENSIONS, ActiveTab, DashboardSnapshot, DbState, LimitsData, Panel, UiMessage,
+    WindowKind,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, SecondsFormat, Utc};
 use std::cell::Cell;
 use std::fs;
+use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +47,8 @@ thread_local! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollCommand {
     SetWindow(WindowKind),
+    // 보이는 탭 (무거운 패널은 이 탭 것만 조회, 바뀌면 즉시 조회)
+    SetTab(ActiveTab),
     RefreshNow,
 }
 
@@ -63,6 +68,21 @@ pub enum AdminOutcome {
     Done(String),
     Failed(Failure),
     Waiting,
+}
+
+// 리포트 본문 적재 요청 (live = UI 가 지금 오늘·이번 주로 보는 대상, language = 요청할 때의 화면 언어)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportRequest {
+    Daily {
+        date: NaiveDate,
+        live: bool,
+        language: ReportLanguage,
+    },
+    Weekly {
+        week_start: NaiveDate,
+        live: bool,
+        language: ReportLanguage,
+    },
 }
 
 // 3. panic 격리 ---------------------------------------------------------------
@@ -110,19 +130,32 @@ pub fn live_event_key(event: &LiveEvent) -> String {
 }
 
 // 5. 수집 스레드 기동 ---------------------------------------------------------
+// tab = 처음 보이는 탭, 관리 포트 상태는 상태 스레드가 받아 두고 수집은 마지막 값을 씀 (수집 스레드가 끝나면 함께 끝남)
 pub fn spawn_poller(
     config: AppConfig,
+    tab: ActiveTab,
     ui_tx: Sender<UiMessage>,
 ) -> anyhow::Result<Sender<PollCommand>> {
     let (command_tx, command_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let status: Arc<Mutex<Panel<StatusSnapshot>>> = Arc::default();
+    let probe_status = Arc::clone(&status);
+    let admin_port = config.ports.admin;
+    thread::Builder::new()
+        .name("cm-tui-status".to_string())
+        .spawn(move || run_status_probe(admin_port, &probe_status, &stop_rx))?;
     thread::Builder::new()
         .name("cm-tui-poller".to_string())
-        .spawn(move || run_poll_loop(config, ui_tx, command_rx))?;
+        .spawn(move || {
+            // 수집 루프가 끝나면 stop_tx 가 사라져 상태 스레드도 끝남
+            let _stop = stop_tx;
+            run_poll_loop(config, tab, &status, &ui_tx, &command_rx);
+        })?;
     Ok(command_tx)
 }
 
-// 6. 수집 루프와 무거운 패널 캐시 ---------------------------------------------
-// 무거운 집계 다섯 패널의 마지막 조회 결과
+// 6. 수집 루프와 캐시 ---------------------------------------------------------
+// 무거운 집계 패널의 마지막 조회 결과 (보이는 탭의 패널만 갱신, 나머지는 마지막 값)
 #[derive(Default)]
 struct HeavyPanels {
     tools: Panel<Vec<ToolLatencyRow>>,
@@ -135,9 +168,90 @@ struct HeavyPanels {
     attribution: Panel<Vec<(AttributionDimension, Vec<MetricAttributionRow>)>>,
 }
 
-// 무거운 패널 재조회 여부: 강제 요청, 첫 수집, 주기 경과
+// 가벼운 패널의 마지막 조회 결과 (DB 변경이 없으면 다시 보냄)
+#[derive(Default)]
+struct LightPanels {
+    overview: Panel<OverviewStats>,
+    today: Panel<OverviewStats>,
+    minutes: Panel<Vec<MinuteBucket>>,
+    events: Panel<Vec<LiveEvent>>,
+    limits: Panel<LimitsData>,
+}
+
+// 틱 사이에 유지하는 연결과 조회 결과
+// light_stamp = 마지막 가벼운 조회 시각과 그때의 data_version, last_heavy = 마지막 무거운 조회 시각
+// (data_version 은 연결마다 따로 세므로 연결을 새로 열면 둘 다 비움)
+#[derive(Default)]
+struct PollCache {
+    store: Option<Store>,
+    light: LightPanels,
+    heavy: HeavyPanels,
+    light_stamp: Option<(Instant, i64)>,
+    last_heavy: Option<Instant>,
+}
+
+// 무거운 패널 종류 (UsageStats = 모델·에이전트 통계, 요청 원본 한 번 읽기로 함께)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeavyPanel {
+    Tools,
+    Hooks,
+    UsageStats,
+    CacheBreaks,
+    Projects,
+    Skills,
+    Attribution,
+}
+
+// 대기 중 쌓인 명령 묶음 (구간·탭은 마지막 값)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CommandBatch {
+    window: Option<WindowKind>,
+    tab: Option<ActiveTab>,
+}
+
+// 무거운 패널 재조회 여부: 강제 요청, 첫 수집, 주기 경과 (DB 가 그대로여도 시간 창이 움직이므로 주기마다)
 fn heavy_due(last: Option<Instant>, now: Instant, forced: bool) -> bool {
     forced || last.is_none_or(|stamp| now.duration_since(stamp) >= HEAVY_INTERVAL)
+}
+
+// 가벼운 패널 재조회 여부: 강제 요청, 첫 수집, DB 변경(data_version, 읽기 실패는 변경으로 봄),
+// 무거운 주기 경과 (분 버킷·구간 경계는 시계로 움직이므로 변경이 없어도 주기마다)
+fn light_due(
+    last: Option<(Instant, i64)>,
+    version: Option<i64>,
+    now: Instant,
+    forced: bool,
+) -> bool {
+    let Some((stamp, last_version)) = last else {
+        return true;
+    };
+    forced || version != Some(last_version) || now.duration_since(stamp) >= HEAVY_INTERVAL
+}
+
+// 탭이 보여 주는 무거운 패널 (여러 탭에 보이는 패널은 각 탭에서 조회, 카드는 자기 탭 격자에만 놓임)
+fn tab_heavy_panels(tab: ActiveTab) -> &'static [HeavyPanel] {
+    match tab {
+        ActiveTab::Overview | ActiveTab::Tools => &[HeavyPanel::Tools],
+        ActiveTab::Hooks => &[HeavyPanel::Hooks],
+        ActiveTab::Models => &[HeavyPanel::UsageStats, HeavyPanel::CacheBreaks],
+        ActiveTab::Agents => &[HeavyPanel::UsageStats],
+        ActiveTab::Settings | ActiveTab::Report => &[],
+        ActiveTab::Projects => &[HeavyPanel::Projects, HeavyPanel::Attribution],
+        ActiveTab::Skills => &[HeavyPanel::Skills, HeavyPanel::Attribution],
+    }
+}
+
+// 도착한 명령과 그동안 쌓인 명령을 한 묶음으로 (묶음 하나가 재조회 한 번이라 새로고침은 따로 남기지 않음)
+fn drain_commands(first: PollCommand, command_rx: &Receiver<PollCommand>) -> CommandBatch {
+    let mut batch = CommandBatch::default();
+    for command in iter::once(first).chain(command_rx.try_iter()) {
+        match command {
+            PollCommand::SetWindow(window) => batch.window = Some(window),
+            PollCommand::SetTab(tab) => batch.tab = Some(tab),
+            PollCommand::RefreshNow => {}
+        }
+    }
+    batch
 }
 
 // 이전 버전 serve 가 만든 DB 는 열 추가가 안 됐을 수 있어 읽기 전용 수집 전에 쓰기 연결로 스키마를 맞춤
@@ -154,7 +268,13 @@ fn upgrade_store_schema(config: &AppConfig) -> Option<String> {
 }
 
 // 2초마다 또는 명령 도착 즉시 수집, UI 가 닫히면 종료 (최초 수집 전에 스키마 갱신 한 번)
-fn run_poll_loop(config: AppConfig, ui_tx: Sender<UiMessage>, command_rx: Receiver<PollCommand>) {
+fn run_poll_loop(
+    config: AppConfig,
+    mut tab: ActiveTab,
+    status: &Mutex<Panel<StatusSnapshot>>,
+    ui_tx: &Sender<UiMessage>,
+    command_rx: &Receiver<PollCommand>,
+) {
     if let Some(detail) = upgrade_store_schema(&config)
         && ui_tx
             .send(UiMessage::SchemaUpgradeFailed { detail })
@@ -163,75 +283,91 @@ fn run_poll_loop(config: AppConfig, ui_tx: Sender<UiMessage>, command_rx: Receiv
         return;
     }
     let mut window = WindowKind::default();
-    let mut store: Option<Store> = None;
-    let mut heavy = HeavyPanels::default();
-    let mut last_heavy: Option<Instant> = None;
+    let mut cache = PollCache::default();
     let mut forced = false;
     loop {
-        // 1. 수집 (DB 가 열린 수집만 무거운 패널 갱신 시각 기록)
-        let now = Instant::now();
-        let due = heavy_due(last_heavy, now, forced);
-        let snapshot = collect_snapshot(&config, window, &mut store, &mut heavy, due);
-        last_heavy = match (&snapshot.db_state, due) {
-            (DbState::Open, true) => Some(now),
-            (DbState::Open, false) => last_heavy,
-            _ => None,
-        };
+        // 1. 수집 (관리 포트 상태는 상태 스레드의 마지막 값)
+        let last_status = status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let snapshot = collect_snapshot(&config, window, tab, last_status, forced, &mut cache);
         forced = false;
         if ui_tx.send(UiMessage::Snapshot(Box::new(snapshot))).is_err() {
             return;
         }
 
-        // 2. 대기 (구간 변경은 캐시를 비우고 재조회, 새로고침은 재조회만)
-        match command_rx.recv_timeout(POLL_INTERVAL) {
-            Ok(PollCommand::SetWindow(next_window)) => {
-                window = next_window;
-                heavy = HeavyPanels::default();
-                forced = true;
-            }
-            Ok(PollCommand::RefreshNow) => forced = true,
-            Err(RecvTimeoutError::Timeout) => {}
+        // 2. 대기 (도착한 명령과 쌓인 명령을 재조회 한 번으로: 구간·탭은 마지막 값, 구간이 바뀌면 무거운 캐시를 비움)
+        let first = match command_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let batch = drain_commands(first, command_rx);
+        if let Some(next_window) = batch.window
+            && next_window != window
+        {
+            window = next_window;
+            cache.heavy = HeavyPanels::default();
+        }
+        tab = batch.tab.unwrap_or(tab);
+        forced = true;
+    }
+}
+
+// 관리 포트 상태 스레드: 상태 조회(연결 1초·응답 3초 한도)를 수집과 떼어 serve 가 멈춰도 DB 스냅샷이 늦지 않음 (연결 실패는 serve 미실행)
+fn run_status_probe(port: u16, status: &Mutex<Panel<StatusSnapshot>>, stop_rx: &Receiver<()>) {
+    loop {
+        let fetched = match guard_panel(|| admin::fetch_status_blocking(port)) {
+            Panel::Failed(_) => Panel::Failed(Failure::ServeOff),
+            other => other,
+        };
+        *status.lock().unwrap_or_else(PoisonError::into_inner) = fetched;
+        // 수집 스레드가 끝나 보내는 쪽이 사라지면 함께 끝남
+        if let Err(RecvTimeoutError::Disconnected) = stop_rx.recv_timeout(POLL_INTERVAL) {
+            return;
         }
     }
 }
 
 // 7. 스냅샷 수집 --------------------------------------------------------------
-// refresh_heavy 이면 무거운 다섯 패널을 조회해 캐시 갱신, 아니면 캐시 복사
+// 가벼운 패널은 DB 변경·강제·주기 때만, 무거운 패널은 주기·명령 때 보이는 탭 것만 조회하고 나머지는 캐시를 복사
+// status = 상태 스레드의 마지막 값 (수집은 관리 포트를 기다리지 않음)
 fn collect_snapshot(
     config: &AppConfig,
     window: WindowKind,
-    store: &mut Option<Store>,
-    heavy: &mut HeavyPanels,
-    refresh_heavy: bool,
+    tab: ActiveTab,
+    status: Panel<StatusSnapshot>,
+    forced: bool,
+    cache: &mut PollCache,
 ) -> DashboardSnapshot {
     let now = Utc::now();
+    let tick = Instant::now();
     let mut snapshot = DashboardSnapshot {
         window,
         taken_at: Some(now),
+        serve_stale: matches!(
+            &status,
+            Panel::Ready(serving) if !BUILD_ID.is_empty() && serving.build_id != *BUILD_ID
+        ),
+        status,
         ..DashboardSnapshot::default()
     };
 
-    // 1. 관리 포트 상태 (연결 실패는 serve 미실행)
-    snapshot.status = match guard_panel(|| admin::fetch_status_blocking(config.ports.admin)) {
-        Panel::Failed(_) => Panel::Failed(Failure::ServeOff),
-        other => other,
-    };
-    snapshot.serve_stale = matches!(
-        &snapshot.status,
-        Panel::Ready(status) if !BUILD_ID.is_empty() && status.build_id != *BUILD_ID
-    );
-
-    // 2. DB 열기 (없으면 빈 상태)
+    // 1. DB 열기 (없으면 빈 상태와 빈 캐시, 새로 연 연결은 조회 시각을 비워 첫 수집처럼)
     let db_path = config.data_dir.join(DB_FILE_NAME);
     if !db_path.is_file() {
-        *store = None;
+        *cache = PollCache::default();
         snapshot.db_state = DbState::Missing;
         return snapshot;
     }
-    if store.is_none() {
+    if cache.store.is_none() {
         match guard_panel(|| Store::open_read_only(&db_path)) {
-            Panel::Ready(opened) => *store = Some(opened),
+            Panel::Ready(opened) => {
+                cache.store = Some(opened);
+                cache.light_stamp = None;
+                cache.last_heavy = None;
+            }
             Panel::Failed(failure) => {
                 snapshot.db_state = DbState::Failed(failure);
                 return snapshot;
@@ -242,10 +378,22 @@ fn collect_snapshot(
             }
         }
     }
-    let Some(open_store) = store.as_ref() else {
+    let Some(open_store) = cache.store.as_ref() else {
         return snapshot;
     };
     snapshot.db_state = DbState::Open;
+
+    // 2. 조회 여부 (data_version 은 다른 연결의 커밋마다 바뀜, 읽기 실패는 None 으로 두어 변경으로 봄)
+    let version: Option<i64> = open_store
+        .with_conn(|conn| conn.query_row("PRAGMA data_version", [], |row| row.get(0)))
+        .ok();
+    let refresh_light = light_due(cache.light_stamp, version, tick, forced);
+    let refresh_heavy = heavy_due(cache.last_heavy, tick, forced);
+    let wanted: &[HeavyPanel] = if refresh_heavy {
+        tab_heavy_panels(tab)
+    } else {
+        &[]
+    };
 
     // 3. 구간 경계
     let WindowBounds {
@@ -255,22 +403,59 @@ fn collect_snapshot(
         today_since,
     } = build_window_bounds(now, window);
 
-    // 4. 가벼운 집계 조회 (매번)
-    snapshot.overview = guard_panel(|| open_store.query_overview(&since, &until));
-    snapshot.today = guard_panel(|| open_store.query_overview(&today_since, &until));
-    snapshot.minutes = guard_panel(|| open_store.query_minute_buckets(&minute_since, &until));
-    snapshot.events = guard_panel(|| open_store.query_recent_events(RECENT_EVENT_LIMIT));
+    // 4. 가벼운 집계 (오늘 구간은 개요와 경계가 같아 개요 결과를 씀, 최근 이벤트는 최신순, 모델 탭 캐시 카드는 공식 최신 스냅샷)
+    if refresh_light {
+        let overview = guard_panel(|| open_store.query_overview(&since, &until));
+        let today = if today_since == since {
+            overview.clone()
+        } else {
+            guard_panel(|| open_store.query_overview(&today_since, &until))
+        };
+        let mut events = guard_panel(|| open_store.query_recent_events(RECENT_EVENT_LIMIT));
+        if let Panel::Ready(rows) = &mut events {
+            rows.sort_by(|left, right| live_event_timestamp(right).cmp(live_event_timestamp(left)));
+        }
+        cache.light = LightPanels {
+            overview,
+            today,
+            minutes: guard_panel(|| open_store.query_minute_buckets(&minute_since, &until)),
+            events,
+            limits: guard_panel(|| {
+                Ok(LimitsData {
+                    latest: open_store.latest_limit_snapshot()?,
+                })
+            }),
+        };
+        cache.light_stamp = version.map(|current| (tick, current));
+    }
 
-    // 5. 무거운 집계 조회 (주기·명령 때만, 그 외에는 캐시)
-    if refresh_heavy {
+    // 5. 무거운 집계 (주기·명령 때 보이는 탭의 패널만)
+    let heavy = &mut cache.heavy;
+    if wanted.contains(&HeavyPanel::Tools) {
         heavy.tools = guard_panel(|| open_store.query_tool_latency(&since, &until, TOOL_ROW_LIMIT));
+    }
+    if wanted.contains(&HeavyPanel::Hooks) {
         heavy.hooks = guard_panel(|| open_store.query_hook_stats(&since, &until));
-        heavy.model_stats = guard_panel(|| open_store.query_model_stats(&since, &until));
-        heavy.agent_stats = guard_panel(|| open_store.query_agent_stats(&since, &until));
+    }
+    if wanted.contains(&HeavyPanel::UsageStats) {
+        (heavy.model_stats, heavy.agent_stats) =
+            match guard_panel(|| open_store.query_usage_stats(&since, &until)) {
+                Panel::Ready((models, agents)) => (Panel::Ready(models), Panel::Ready(agents)),
+                Panel::Failed(failure) => (Panel::Failed(failure.clone()), Panel::Failed(failure)),
+                Panel::Pending => (Panel::Pending, Panel::Pending),
+            };
+    }
+    if wanted.contains(&HeavyPanel::CacheBreaks) {
         heavy.cache_breaks =
             guard_panel(|| open_store.query_cache_breaks(&since, &until, CACHE_BREAK_LIMIT));
+    }
+    if wanted.contains(&HeavyPanel::Projects) {
         heavy.projects = guard_panel(|| open_store.query_project_stats(&since, &until));
+    }
+    if wanted.contains(&HeavyPanel::Skills) {
         heavy.skills = guard_panel(|| open_store.query_skill_stats(&since, &until));
+    }
+    if wanted.contains(&HeavyPanel::Attribution) {
         // 지표 테이블이 없는 이전 DB 는 지표 없음(빈 목록)으로 취급
         heavy.attribution = guard_panel(|| {
             let mut by_dimension = Vec::with_capacity(ATTRIBUTION_DIMENSIONS.len());
@@ -285,27 +470,24 @@ fn collect_snapshot(
             Ok(by_dimension)
         });
     }
-    snapshot.tools = heavy.tools.clone();
-    snapshot.hooks = heavy.hooks.clone();
-    snapshot.model_stats = heavy.model_stats.clone();
-    snapshot.agent_stats = heavy.agent_stats.clone();
-    snapshot.cache_breaks = heavy.cache_breaks.clone();
-    snapshot.projects = heavy.projects.clone();
-    snapshot.skills = heavy.skills.clone();
-    snapshot.attribution = heavy.attribution.clone();
-
-    // 5-1. 모델 탭 캐시 카드 입력 (공식 최신 스냅샷, 매번)
-    snapshot.limits = guard_panel(|| {
-        Ok(LimitsData {
-            latest: open_store.latest_limit_snapshot()?,
-        })
-    });
-
-    // 6. 최근 이벤트 최신순 정렬 (조회 순서 가정 제거)
-    if let Panel::Ready(events) = &mut snapshot.events {
-        events.sort_by(|left, right| live_event_timestamp(right).cmp(live_event_timestamp(left)));
+    if refresh_heavy {
+        cache.last_heavy = Some(tick);
     }
 
+    // 6. 스냅샷 조립 (가벼운 패널은 이번 또는 직전 조회, 무거운 패널은 캐시)
+    snapshot.overview = cache.light.overview.clone();
+    snapshot.today = cache.light.today.clone();
+    snapshot.minutes = cache.light.minutes.clone();
+    snapshot.events = cache.light.events.clone();
+    snapshot.limits = cache.light.limits.clone();
+    snapshot.tools = cache.heavy.tools.clone();
+    snapshot.hooks = cache.heavy.hooks.clone();
+    snapshot.model_stats = cache.heavy.model_stats.clone();
+    snapshot.agent_stats = cache.heavy.agent_stats.clone();
+    snapshot.cache_breaks = cache.heavy.cache_breaks.clone();
+    snapshot.projects = cache.heavy.projects.clone();
+    snapshot.skills = cache.heavy.skills.clone();
+    snapshot.attribution = cache.heavy.attribution.clone();
     snapshot
 }
 
@@ -357,72 +539,120 @@ pub fn spawn_settings_load(config: AppConfig, ui_tx: Sender<UiMessage>) {
 // 9. 리포트 본문 적재 ---------------------------------------------------------
 // DB 없음은 안내 문구, 리포트 없음은 Ready(None)
 // live = 화면이 지금 "오늘"로 보는 날 (시계를 다시 읽지 않고 UI 의 판단을 그대로 따름)
-pub fn load_report_body(config: &AppConfig, date: NaiveDate, live: bool) -> Panel<Option<String>> {
+// store = 재사용할 읽기 전용 연결 (없으면 열어 채움, DB 파일이 없어지면 비움)
+pub fn load_report_body(
+    config: &AppConfig,
+    store: &mut Option<Store>,
+    date: NaiveDate,
+    live: bool,
+) -> Panel<Option<String>> {
     let db_path = config.data_dir.join(DB_FILE_NAME);
     if !db_path.is_file() {
+        *store = None;
         return Panel::Failed(Failure::DbMissing);
     }
     // 오늘은 아직 끝나지 않은 날이라 저장본 대신 읽기 전용 DB 로 지금까지의 리포트를 바로 만듦 (저장하지 않음)
     guard_panel(|| {
-        let store = Store::open_read_only(&db_path)?;
+        let opened = match store.take() {
+            Some(open) => open,
+            None => Store::open_read_only(&db_path)?,
+        };
+        let open_store = store.insert(opened);
         if live {
-            return report::build_daily_report(&store, date, config.report.language).map(Some);
+            return report::build_daily_report(
+                open_store,
+                date,
+                config.report.language,
+                &config.agents_dir(),
+            )
+            .map(Some);
         }
-        store.load_daily_report(&date.format("%Y-%m-%d").to_string())
+        open_store.load_daily_report(&date.format("%Y-%m-%d").to_string())
     })
 }
 
 // 9-1. 주간 리포트 본문 적재 --------------------------------------------------
 // live = 화면이 지금 "이번 주"로 보는 주: 읽기 전용 DB 로 지금까지의 주간 본문을 바로 만들고, 아니면 저장본을 읽음 (저장 키 YYYY-Www)
+// store = 일간과 같은 재사용 연결
 pub fn load_weekly_report_body(
     config: &AppConfig,
+    store: &mut Option<Store>,
     week_start: NaiveDate,
     live: bool,
 ) -> Panel<Option<String>> {
     let db_path = config.data_dir.join(DB_FILE_NAME);
     if !db_path.is_file() {
+        *store = None;
         return Panel::Failed(Failure::DbMissing);
     }
     guard_panel(|| {
-        let store = Store::open_read_only(&db_path)?;
+        let opened = match store.take() {
+            Some(open) => open,
+            None => Store::open_read_only(&db_path)?,
+        };
+        let open_store = store.insert(opened);
         if live {
-            return report::build_weekly_report(&store, week_start, config.report.language)
+            return report::build_weekly_report(open_store, week_start, config.report.language)
                 .map(Some);
         }
-        store.load_daily_report(&report::format_week_key(week_start))
+        open_store.load_daily_report(&report::format_week_key(week_start))
     })
 }
 
-pub fn spawn_weekly_report_load(
+// 10. 리포트 적재 스레드 ------------------------------------------------------
+// 요청마다 스레드를 띄우지 않고 한 스레드가 읽기 전용 연결 하나로 처리, 처리 중 밀린 요청은 마지막 것만 (화면은 마지막으로 고른 날·주만 받음)
+pub fn spawn_report_worker(
     config: AppConfig,
     ui_tx: Sender<UiMessage>,
-    week_start: NaiveDate,
-    live: bool,
-) {
-    let _ = thread::Builder::new()
-        .name("cm-tui-report-week".to_string())
-        .spawn(move || {
-            let body = load_weekly_report_body(&config, week_start, live);
-            let _ = ui_tx.send(UiMessage::WeeklyReport {
-                week_start,
-                language: config.report.language,
-                body,
-            });
-        });
+) -> anyhow::Result<Sender<ReportRequest>> {
+    let (request_tx, request_rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("cm-tui-report".to_string())
+        .spawn(move || run_report_worker(config, &ui_tx, &request_rx))?;
+    Ok(request_tx)
 }
 
-// 10. 리포트 적재 스레드 ------------------------------------------------------
-pub fn spawn_report_load(config: AppConfig, ui_tx: Sender<UiMessage>, date: NaiveDate, live: bool) {
-    let _ = thread::Builder::new()
-        .name("cm-tui-report".to_string())
-        .spawn(move || {
-            let body = load_report_body(&config, date, live);
-            let _ = ui_tx.send(UiMessage::Report {
+// UI 가 닫혀 요청 채널이 끊기면 종료 (본문 언어는 요청의 화면 언어)
+fn run_report_worker(
+    mut config: AppConfig,
+    ui_tx: &Sender<UiMessage>,
+    request_rx: &Receiver<ReportRequest>,
+) {
+    let mut store: Option<Store> = None;
+    while let Ok(first) = request_rx.recv() {
+        let request = request_rx.try_iter().last().unwrap_or(first);
+        let message = match request {
+            ReportRequest::Daily {
                 date,
-                language: config.report.language,
-                body,
-            });
-        });
+                live,
+                language,
+            } => {
+                config.report.language = language;
+                let body = load_report_body(&config, &mut store, date, live);
+                UiMessage::Report {
+                    date,
+                    language,
+                    body,
+                }
+            }
+            ReportRequest::Weekly {
+                week_start,
+                live,
+                language,
+            } => {
+                config.report.language = language;
+                let body = load_weekly_report_body(&config, &mut store, week_start, live);
+                UiMessage::WeeklyReport {
+                    week_start,
+                    language,
+                    body,
+                }
+            }
+        };
+        if ui_tx.send(message).is_err() {
+            return;
+        }
+    }
 }
 
 // 11. 관리 포트 요청 스레드 ---------------------------------------------------
@@ -489,9 +719,9 @@ pub fn spawn_admin_action(
                 outcome: result,
             });
 
-            // 4. 리포트 생성 후 본문 갱신
+            // 4. 리포트 생성 후 본문 갱신 (드문 요청이라 연결은 새로 열고 버림, 리포트 스레드의 마지막 요청을 밀어내지 않음)
             if let (true, AdminAction::GenerateReport(date)) = (succeeded, action) {
-                let body = load_report_body(&config, date, date == today);
+                let body = load_report_body(&config, &mut None, date, date == today);
                 let _ = ui_tx.send(UiMessage::Report {
                     date,
                     language: config.report.language,
@@ -500,7 +730,7 @@ pub fn spawn_admin_action(
             }
             if let (true, AdminAction::GenerateWeeklyReport(week_start)) = (succeeded, action) {
                 let live = week_start == report::week_start_of(today);
-                let body = load_weekly_report_body(&config, week_start, live);
+                let body = load_weekly_report_body(&config, &mut None, week_start, live);
                 let _ = ui_tx.send(UiMessage::WeeklyReport {
                     week_start,
                     language: config.report.language,
@@ -551,7 +781,7 @@ mod tests {
         let today = Local::now().date_naive();
 
         // 오늘: 저장본이 없어도 지금까지의 본문을 만듦
-        let live = load_report_body(&config, today, true);
+        let live = load_report_body(&config, &mut None, today, true);
         let label = today.format("%Y-%m-%d").to_string();
         assert!(
             matches!(&live, Panel::Ready(Some(body)) if body.contains(&label)),
@@ -561,20 +791,20 @@ mod tests {
         // 어제: 저장본만 읽으므로 없으면 빈 값
         let yesterday = today.pred_opt().unwrap();
         assert!(matches!(
-            load_report_body(&config, yesterday, false),
+            load_report_body(&config, &mut None, yesterday, false),
             Panel::Ready(None)
         ));
 
         // 실시간 여부는 호출한 UI 의 판단을 따름 (시계를 다시 읽지 않음): 자정이 지나 지난 날이 된 날은 live=false 로 저장본만, 새 오늘은 live=true 로 바로 만듦
         assert!(matches!(
-            load_report_body(&config, today, false),
+            load_report_body(&config, &mut None, today, false),
             Panel::Ready(None)
         ));
         let next_day = today.succ_opt().unwrap();
         let next_label = next_day.format("%Y-%m-%d").to_string();
         assert!(
             matches!(
-                &load_report_body(&config, next_day, true),
+                &load_report_body(&config, &mut None, next_day, true),
                 Panel::Ready(Some(body)) if body.contains(&next_label)
             ),
             "{next_label}"
@@ -597,7 +827,7 @@ mod tests {
 
         // 이번 주: 저장본이 없어도 지금까지의 주간 본문을 만들고 저장하지 않음
         let key = report::format_week_key(this_week);
-        let live = load_weekly_report_body(&config, this_week, true);
+        let live = load_weekly_report_body(&config, &mut None, this_week, true);
         assert!(
             matches!(&live, Panel::Ready(Some(body)) if body.contains(&key)),
             "{key}"
@@ -606,19 +836,19 @@ mod tests {
 
         // 지난 주: 저장본만 읽으므로 없으면 빈 값, 저장하면 그 본문
         assert!(matches!(
-            load_weekly_report_body(&config, last_week, false),
+            load_weekly_report_body(&config, &mut None, last_week, false),
             Panel::Ready(None)
         ));
 
         // 실시간 여부는 UI 의 판단: 자정을 넘긴 이전 주는 live=false 로 저장본만, 새 이번 주는 live=true 로 바로 만듦
         assert!(matches!(
-            load_weekly_report_body(&config, this_week, false),
+            load_weekly_report_body(&config, &mut None, this_week, false),
             Panel::Ready(None)
         ));
         let next_week = this_week + ChronoDuration::days(7);
         let next_key = report::format_week_key(next_week);
         assert!(matches!(
-            &load_weekly_report_body(&config, next_week, true),
+            &load_weekly_report_body(&config, &mut None, next_week, true),
             Panel::Ready(Some(body)) if body.contains(&next_key)
         ));
         store
@@ -629,7 +859,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            &load_weekly_report_body(&config, last_week, false),
+            &load_weekly_report_body(&config, &mut None, last_week, false),
             Panel::Ready(Some(body)) if body == "stored weekly body"
         ));
 
@@ -639,7 +869,7 @@ mod tests {
             ..config
         };
         assert!(matches!(
-            load_weekly_report_body(&missing, this_week, true),
+            load_weekly_report_body(&missing, &mut None, this_week, true),
             Panel::Failed(Failure::DbMissing)
         ));
         drop(store);
@@ -667,11 +897,17 @@ mod tests {
             data_dir: dir.clone(),
             ..crate::tui::test_support::sample_config()
         };
-        let mut store = None;
-        let mut heavy = HeavyPanels::default();
+        let mut cache = PollCache::default();
 
         // 처음(무거운 주기): 공식 최신 스냅샷
-        let first = collect_snapshot(&config, WindowKind::Hour, &mut store, &mut heavy, true);
+        let first = collect_snapshot(
+            &config,
+            WindowKind::Hour,
+            ActiveTab::Models,
+            Panel::Pending,
+            true,
+            &mut cache,
+        );
         let Panel::Ready(data) = &first.limits else {
             panic!("{:?}", first.limits);
         };
@@ -680,8 +916,15 @@ mod tests {
             Some(42.0)
         );
 
-        // 무거운 주기가 아니어도 스냅샷은 다시 읽음
-        let second = collect_snapshot(&config, WindowKind::Hour, &mut store, &mut heavy, false);
+        // 무거운 주기가 아니어도 스냅샷은 함께 옴
+        let second = collect_snapshot(
+            &config,
+            WindowKind::Hour,
+            ActiveTab::Models,
+            Panel::Pending,
+            false,
+            &mut cache,
+        );
         let Panel::Ready(cached) = &second.limits else {
             panic!("{:?}", second.limits);
         };
@@ -785,7 +1028,7 @@ mod tests {
         let mut config = crate::tui::test_support::sample_config();
         config.data_dir = std::env::temp_dir().join("cm-tui-test-no-such-dir");
         let date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
-        let body = load_report_body(&config, date, false);
+        let body = load_report_body(&config, &mut None, date, false);
         assert!(matches!(&body, Panel::Failed(Failure::DbMissing)));
     }
 
@@ -813,5 +1056,300 @@ mod tests {
         let detail = upgrade_store_schema(&config);
         assert!(detail.is_some_and(|text| !text.is_empty()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // TUI 스키마 갱신은 조회 인덱스를 만들지 않음 (큰 DB 쓰기 잠금은 serve·index 의 build_query_indexes 몫)
+    #[test]
+    fn schema_upgrade_builds_no_query_index_while_the_writer_path_does() {
+        let dir = std::env::temp_dir().join(format!("cm-schema-no-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE_NAME);
+        let config = AppConfig {
+            data_dir: dir.clone(),
+            ..crate::tui::test_support::sample_config()
+        };
+        let index_count = || -> i64 {
+            Store::open_read_only(&db_path)
+                .unwrap()
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
+                         ('idx_api_requests_source_ts', 'idx_tool_calls_name_ts', 'idx_hook_events_outcome_ts')",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap()
+        };
+        drop(Store::open_store(&db_path).unwrap());
+        assert_eq!(upgrade_store_schema(&config), None);
+        assert_eq!(index_count(), 0);
+        Store::open_store(&db_path)
+            .unwrap()
+            .build_query_indexes()
+            .unwrap();
+        assert_eq!(index_count(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 명령 묶기: 구간을 여러 번 돌리거나 새로고침을 누르고 있어도 재조회는 한 번, 구간·탭은 마지막 값
+    #[test]
+    fn queued_poll_commands_drain_into_one_refresh_with_the_last_window_and_tab() {
+        let (command_tx, command_rx) = mpsc::channel();
+        for command in [
+            PollCommand::SetWindow(WindowKind::Hour),
+            PollCommand::RefreshNow,
+            PollCommand::SetWindow(WindowKind::Day),
+            PollCommand::SetTab(ActiveTab::Hooks),
+            PollCommand::SetWindow(WindowKind::Week),
+            PollCommand::RefreshNow,
+        ] {
+            command_tx.send(command).unwrap();
+        }
+        let first = command_rx.recv().unwrap();
+        assert_eq!(
+            drain_commands(first, &command_rx),
+            CommandBatch {
+                window: Some(WindowKind::Week),
+                tab: Some(ActiveTab::Hooks),
+            }
+        );
+        assert!(command_rx.try_recv().is_err());
+
+        // 새로고침만: 구간·탭은 그대로
+        assert_eq!(
+            drain_commands(PollCommand::RefreshNow, &command_rx),
+            CommandBatch::default()
+        );
+    }
+
+    // 가벼운 조회는 data_version 이 그대로면 건너뛰고, 다른 연결이 쓰거나 강제·주기가 오면 다시 조회
+    #[test]
+    fn light_queries_skip_while_the_data_version_is_unchanged() {
+        use crate::store::limits::LimitSnapshot;
+
+        // 1. 판정 규칙
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        assert!(light_due(None, Some(1), start, false));
+        assert!(!light_due(
+            Some((start, 1)),
+            Some(1),
+            start + 9 * second,
+            false
+        ));
+        assert!(light_due(Some((start, 1)), Some(2), start + second, false));
+        assert!(light_due(Some((start, 1)), None, start + second, false));
+        assert!(light_due(Some((start, 1)), Some(1), start + second, true));
+        // 변경이 없어도 무거운 주기마다 시계 구간을 다시 계산
+        assert!(light_due(
+            Some((start, 1)),
+            Some(1),
+            start + 10 * second,
+            false
+        ));
+
+        // 2. 실제 DB: 쓰기 전 두 번째 수집은 조회 없이 직전 결과, 쓰기 뒤에는 새 조회
+        let dir = std::env::temp_dir().join(format!("cm-poll-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let writer = Store::open_store(&dir.join(DB_FILE_NAME)).unwrap();
+        let config = AppConfig {
+            data_dir: dir.clone(),
+            ..crate::tui::test_support::sample_config()
+        };
+        let mut cache = PollCache::default();
+        let collect = |cache: &mut PollCache| {
+            collect_snapshot(
+                &config,
+                WindowKind::Hour,
+                ActiveTab::Overview,
+                Panel::Pending,
+                false,
+                cache,
+            )
+        };
+        let first = collect(&mut cache);
+        assert!(matches!(first.db_state, DbState::Open));
+        assert!(matches!(&first.limits, Panel::Ready(data) if data.latest.is_none()));
+        let stamp = cache.light_stamp;
+        assert!(stamp.is_some());
+        let unchanged = collect(&mut cache);
+        assert_eq!(cache.light_stamp, stamp);
+        assert!(matches!(&unchanged.limits, Panel::Ready(data) if data.latest.is_none()));
+
+        writer
+            .insert_limit_snapshot(&LimitSnapshot {
+                ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                session_id: "sess-1".to_string(),
+                five_hour_pct: Some(42.0),
+                ..LimitSnapshot::default()
+            })
+            .unwrap();
+        let changed = collect(&mut cache);
+        assert_ne!(cache.light_stamp, stamp);
+        assert!(matches!(&changed.limits, Panel::Ready(data) if data.latest.is_some()));
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 무거운 조회는 보이는 탭의 패널만, 다른 탭 패널은 마지막 값 유지
+    #[test]
+    fn heavy_refresh_computes_only_the_visible_tab_panels() {
+        // 1. 탭별 패널 (화면 코드가 읽는 스냅샷 필드)
+        assert_eq!(tab_heavy_panels(ActiveTab::Overview), &[HeavyPanel::Tools]);
+        assert_eq!(tab_heavy_panels(ActiveTab::Tools), &[HeavyPanel::Tools]);
+        assert_eq!(tab_heavy_panels(ActiveTab::Hooks), &[HeavyPanel::Hooks]);
+        assert_eq!(
+            tab_heavy_panels(ActiveTab::Models),
+            &[HeavyPanel::UsageStats, HeavyPanel::CacheBreaks]
+        );
+        assert_eq!(
+            tab_heavy_panels(ActiveTab::Agents),
+            &[HeavyPanel::UsageStats]
+        );
+        assert!(tab_heavy_panels(ActiveTab::Settings).is_empty());
+        assert!(tab_heavy_panels(ActiveTab::Report).is_empty());
+        assert_eq!(
+            tab_heavy_panels(ActiveTab::Projects),
+            &[HeavyPanel::Projects, HeavyPanel::Attribution]
+        );
+        assert_eq!(
+            tab_heavy_panels(ActiveTab::Skills),
+            &[HeavyPanel::Skills, HeavyPanel::Attribution]
+        );
+
+        // 2. 실제 DB: 훅 탭은 훅만, 모델 탭으로 바꾸면 모델·에이전트·캐시 붕괴를 더하고 훅은 유지
+        let dir = std::env::temp_dir().join(format!("cm-poll-tab-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        drop(Store::open_store(&dir.join(DB_FILE_NAME)).unwrap());
+        let config = AppConfig {
+            data_dir: dir.clone(),
+            ..crate::tui::test_support::sample_config()
+        };
+        let mut cache = PollCache::default();
+        let hooks = collect_snapshot(
+            &config,
+            WindowKind::Hour,
+            ActiveTab::Hooks,
+            Panel::Pending,
+            true,
+            &mut cache,
+        );
+        assert!(matches!(hooks.hooks, Panel::Ready(_)));
+        assert!(matches!(hooks.tools, Panel::Pending));
+        assert!(matches!(hooks.model_stats, Panel::Pending));
+        assert!(matches!(hooks.attribution, Panel::Pending));
+
+        let models = collect_snapshot(
+            &config,
+            WindowKind::Hour,
+            ActiveTab::Models,
+            Panel::Pending,
+            true,
+            &mut cache,
+        );
+        assert!(matches!(models.model_stats, Panel::Ready(_)));
+        assert!(matches!(models.agent_stats, Panel::Ready(_)));
+        assert!(matches!(models.cache_breaks, Panel::Ready(_)));
+        assert!(matches!(models.hooks, Panel::Ready(_)));
+        assert!(matches!(models.tools, Panel::Pending));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 리포트 스레드: 처리 전 쌓인 요청은 마지막 것만 만들고, 요청 채널이 닫히면 끝남
+    #[test]
+    fn report_worker_builds_only_the_latest_pending_request() {
+        let dir = std::env::temp_dir().join(format!("cm-report-worker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        drop(Store::open_store(&dir.join(DB_FILE_NAME)).unwrap());
+        let config = AppConfig {
+            data_dir: dir.clone(),
+            ..crate::tui::test_support::sample_config()
+        };
+        let today = Local::now().date_naive();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (request_tx, request_rx) = mpsc::channel();
+        for offset in [2, 1, 0] {
+            let date = today - ChronoDuration::days(offset);
+            request_tx
+                .send(ReportRequest::Daily {
+                    date,
+                    live: offset == 0,
+                    language: ReportLanguage::En,
+                })
+                .unwrap();
+        }
+        drop(request_tx);
+
+        run_report_worker(config, &ui_tx, &request_rx);
+        let replies: Vec<UiMessage> = ui_rx.try_iter().collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let label = today.format("%Y-%m-%d").to_string();
+        assert!(
+            matches!(
+                &replies[0],
+                UiMessage::Report { date, body: Panel::Ready(Some(text)), .. }
+                    if *date == today && text.contains(&label)
+            ),
+            "{replies:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 성능 측정 (기본 제외): CM_PERF_DB_DIR 의 cm.sqlite 사본으로 주간 구간 수집 시간을 잼
+    // CM_PERF_UPGRADE 가 있으면 먼저 스키마 갱신(사본에 쓰기), CM_PERF_DUMP 가 있으면 고정 구간 모델·에이전트 통계 JSON 저장
+    #[test]
+    #[ignore]
+    fn perf_probe_week_snapshot() {
+        let Some(dir) = std::env::var_os("CM_PERF_DB_DIR") else {
+            return;
+        };
+        let config = AppConfig {
+            data_dir: std::path::PathBuf::from(dir),
+            ..crate::tui::test_support::sample_config()
+        };
+        if std::env::var_os("CM_PERF_UPGRADE").is_some() {
+            let started = Instant::now();
+            assert_eq!(upgrade_store_schema(&config), None);
+            eprintln!("schema upgrade: {:?}", started.elapsed());
+        }
+        let mut cache = PollCache::default();
+        for round in 0..2 {
+            for tab in ActiveTab::ALL {
+                let started = Instant::now();
+                collect_snapshot(
+                    &config,
+                    WindowKind::Week,
+                    tab,
+                    Panel::Pending,
+                    true,
+                    &mut cache,
+                );
+                eprintln!("round {round} {tab:?} forced tick: {:?}", started.elapsed());
+            }
+        }
+        for round in 0..3 {
+            let started = Instant::now();
+            collect_snapshot(
+                &config,
+                WindowKind::Week,
+                ActiveTab::Overview,
+                Panel::Pending,
+                false,
+                &mut cache,
+            );
+            eprintln!("round {round} unchanged tick: {:?}", started.elapsed());
+        }
+        let Some(dump) = std::env::var_os("CM_PERF_DUMP") else {
+            return;
+        };
+        let open = cache.store.as_ref().unwrap();
+        let (since, until) = ("2026-12-05T10:30:00.000Z", "2026-12-12T10:31:00.000Z");
+        let usage = open.query_usage_stats(since, until).unwrap();
+        fs::write(dump, serde_json::to_string_pretty(&usage).unwrap()).unwrap();
     }
 }

@@ -39,6 +39,8 @@ backfill_days = 7
 [report]
 enabled = true
 # dir = "C:/Users/<user>/.config/claude-monitor/reports"
+# agents_dir holds the agent definitions (*.md); their model: frontmatter is each role's default model in the daily report subagent table; it defaults to <claude_home>/agents
+# agents_dir = "C:/Users/<user>/.claude/agents"
 run_hour = 0
 # Report text language: "ko" or "en"
 language = "en"

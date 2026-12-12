@@ -1,6 +1,7 @@
 //! transcript/files.rs
 //! projects 폴더의 최근 변경 jsonl 파일 탐색.
 
+use anyhow::Context;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -16,14 +17,22 @@ pub struct TranscriptFile {
 }
 
 // 2. 파일 탐색 ----------------------------------------------------------------
-// cutoff_ms 이후 수정된 jsonl 만, 경로순 정렬
-pub fn discover_transcript_files(root: &Path, cutoff_ms: i64) -> Vec<TranscriptFile> {
+// cutoff_ms 이후 수정된 jsonl 만, 경로순 정렬 (루트 읽기 실패는 오류)
+pub fn discover_transcript_files(
+    root: &Path,
+    cutoff_ms: i64,
+) -> anyhow::Result<Vec<TranscriptFile>> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
 
     while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if dir == root => {
+                return Err(err)
+                    .with_context(|| format!("기록 폴더 읽기 실패: {}", root.display()));
+            }
+            Err(_) => continue,
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -72,5 +81,5 @@ pub fn discover_transcript_files(root: &Path, cutoff_ms: i64) -> Vec<TranscriptF
     }
 
     found.sort_by(|left, right| left.path.cmp(&right.path));
-    found
+    Ok(found)
 }

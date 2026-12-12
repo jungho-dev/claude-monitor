@@ -128,7 +128,13 @@ fn main() -> ExitCode {
             TuiExit::Restart => serve::restart_with_latest_build(&config, args.config.as_deref()),
         }),
         CliCommand::Index => Store::open_store(&config.data_dir.join(DB_FILE_NAME))
-            .and_then(|store| transcript::index_transcripts_once(&config, &store))
+            .and_then(|store| {
+                // 조회 인덱스 실패는 색인을 막지 않음 (다음 serve·index 가 다시 시도)
+                if let Err(err) = store.build_query_indexes() {
+                    eprintln!("[cm] 조회 인덱스 생성 실패 (색인 계속): {err:#}");
+                }
+                transcript::index_transcripts_once(&config, &store)
+            })
             .map(|summary| {
                 println!(
                     "{}",

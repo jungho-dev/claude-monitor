@@ -69,10 +69,13 @@ pub struct LineBlock {
 }
 
 // 4-1. 도구 입력 엿보기 -------------------------------------------------------
-// Skill 도구의 skill 값만 짧은 식별자로 보관 (형식이 다르면 빈 값)
+// Skill 도구의 skill 값, Agent 도구의 subagent_type·model·effort 값만 짧은 식별자로 보관 (형식이 다르면 빈 값)
 #[derive(Debug, Default)]
 pub struct ToolInputPeek {
     pub skill: String,
+    pub subagent_type: String,
+    pub model: String,
+    pub effort: String,
 }
 
 struct ToolInputVisitor;
@@ -93,10 +96,16 @@ impl<'de> Visitor<'de> for ToolInputVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ToolInputPeek, A::Error> {
         let mut peek = ToolInputPeek::default();
         while let Some(key) = map.next_key::<String>()? {
-            if key == "skill" {
-                peek.skill = skill_label(map.next_value::<serde_json::Value>()?);
-            } else {
-                map.next_value::<IgnoredAny>()?;
+            match key.as_str() {
+                "skill" => peek.skill = input_label(map.next_value::<serde_json::Value>()?),
+                "subagent_type" => {
+                    peek.subagent_type = input_label(map.next_value::<serde_json::Value>()?);
+                }
+                "model" => peek.model = input_label(map.next_value::<serde_json::Value>()?),
+                "effort" => peek.effort = input_label(map.next_value::<serde_json::Value>()?),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
             }
         }
         Ok(peek)
@@ -132,8 +141,8 @@ impl<'de> Visitor<'de> for ToolInputVisitor {
     }
 }
 
-// 스킬 이름 정규화: 앞 슬래시 제거, 식별자 문자와 길이 한도를 벗어나면 버림
-fn skill_label(value: serde_json::Value) -> String {
+// 도구 입력 식별자 정규화 (스킬 이름, 서브에이전트 종류, 모델, 노력): 앞 슬래시 제거, 식별자 문자와 길이 한도를 벗어나면 버림
+fn input_label(value: serde_json::Value) -> String {
     let serde_json::Value::String(text) = value else {
         return String::new();
     };

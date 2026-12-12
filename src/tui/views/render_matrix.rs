@@ -1113,11 +1113,11 @@ fn views_use_no_raw_colors_and_no_inline_korean_display_strings() {
         }
         for (index, line) in code.lines().enumerate() {
             let body = line.split("//").next().unwrap_or("");
-            let hangul = body
+            let has_korean = body
                 .chars()
                 .any(|letter| ('\u{AC00}'..='\u{D7A3}').contains(&letter));
             assert!(
-                !hangul,
+                !has_korean,
                 "{name}:{}: 화면 문구는 카탈로그에서만: {line}",
                 index + 1
             );

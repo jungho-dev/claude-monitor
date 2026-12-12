@@ -10,7 +10,7 @@ use super::{
     write_daily_report, write_weekly_report,
 };
 use crate::core::config::ReportLanguage;
-use crate::core::model::{IngestBatch, OtelEventRow};
+use crate::core::model::{ApiRequestRow, DataSource, IngestBatch, OtelEventRow, ToolCallRow};
 use crate::net::admin::run_admin_server;
 use crate::net::admin::test_support::{
     TEST_ADMIN_TOKEN, build_test_config, build_test_context, send_raw, wait_until_listening,
@@ -32,8 +32,13 @@ fn report_covers_indexed_fixture_day() {
     let report_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("날짜");
 
     // 1. 본문 구성
-    let markdown =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::Ko).expect("리포트");
+    let markdown = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     for expected in [
         "## 1. 요약",
         "- API 요청: 7건",
@@ -99,17 +104,24 @@ fn report_renders_previous_day_comparison_as_box_table() {
 
     // 1. 전일 기록이 있는 날 (다음 날 리포트의 전일 = 시드 일자)
     let report_date = NaiveDate::from_ymd_opt(2026, 11, 11).expect("날짜");
-    let markdown =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::Ko).expect("리포트");
+    let markdown = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     assert!(
         markdown.contains("## 2. 전일 대비\n\n```text\n┌"),
         "{markdown}"
     );
-    assert!(
-        markdown
-            .lines()
-            .any(|line| line.starts_with('│') && line.contains("항목") && line.contains("증감"))
-    );
+    let header = markdown
+        .lines()
+        .find(|line| line.starts_with('│') && line.contains("항목") && line.contains("증감"))
+        .expect("대비 표 머리글");
+    let previous_at = header.find("전일").expect("전일 열");
+    let today_at = header.find("당일").expect("당일 열");
+    assert!(previous_at < today_at, "전일 열이 당일 열보다 앞: {header}");
     assert!(markdown.contains("│ API 요청 "));
     assert!(!markdown.contains("전일 기록 없음"));
 }
@@ -267,8 +279,13 @@ fn english_daily_report_uses_english_text_and_keeps_tables_aligned() {
     let report_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("날짜");
 
     // 1. 핵심 줄 (숫자·모델 이름은 그대로)
-    let markdown =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::En).expect("리포트");
+    let markdown = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::En,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     for expected in [
         "# Daily Agent Report 2026-11-10",
         "## 1. Summary",
@@ -465,7 +482,7 @@ fn current_week_live_build_is_not_stored_and_accepts_any_day_of_the_week() {
 
 // 9-2. 한글 모델 이름 표 정렬 -------------------------------------------------
 #[test]
-fn weekly_tables_stay_aligned_with_hangul_names_and_show_cost_change() {
+fn weekly_tables_stay_aligned_with_korean_names_and_show_cost_change() {
     let monday = NaiveDate::from_ymd_opt(2026, 11, 9).expect("날짜");
     let mut input = WeeklyInput {
         week_start: monday,
@@ -836,8 +853,13 @@ fn compaction_section_is_written_only_with_data_in_both_languages() {
     let week_start = NaiveDate::from_ymd_opt(2026, 11, 9).expect("날짜");
 
     // 1. 기록이 없으면 구간 없음 (기존 구간 번호 유지)
-    let before =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::Ko).expect("리포트");
+    let before = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     assert!(!before.contains("컴팩션·컨텍스트"));
     assert!(before.contains("## 7. 자동 제안"));
     let tables_before = count_aligned_tables(&before);
@@ -847,8 +869,13 @@ fn compaction_section_is_written_only_with_data_in_both_languages() {
         .expect("이벤트 적재");
 
     // 2. 일일 한국어 (자동 제안 번호가 한 칸 밀림)
-    let korean =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::Ko).expect("리포트");
+    let korean = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     for expected in [
         "## 7. 컴팩션·컨텍스트",
         "- 컴팩션: 2회 (자동 1 / 수동 1 / 실패 1, 세션 1개)",
@@ -862,8 +889,13 @@ fn compaction_section_is_written_only_with_data_in_both_languages() {
     assert_eq!(count_aligned_tables(&korean), tables_before + 1);
 
     // 3. 일일 영어
-    let english =
-        build_daily_report(&workspace.store, report_date, ReportLanguage::En).expect("리포트");
+    let english = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::En,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
     for expected in [
         "## 7. Compaction and Context",
         "- Compactions: 2 (auto 1 / manual 1 / failed 1, sessions 1)",
@@ -893,4 +925,242 @@ fn compaction_section_is_written_only_with_data_in_both_languages() {
     assert!(weekly_ko.contains("## 8. 컴팩션·컨텍스트"));
     assert!(weekly_ko.contains("## 9. 자동 제안"));
     count_aligned_tables(&weekly_ko);
+}
+
+// 14. 하위 에이전트 실행별 모델 -----------------------------------------------
+// 역할·모델 표의 한 행 칸 (역할, 모델, 기본, 실행, 상향, effort, 출력, 비용, 실행당), 없으면 빈 목록
+fn subagent_cells(markdown: &str, role: &str, model: &str) -> Vec<String> {
+    markdown
+        .lines()
+        .filter(|line| line.starts_with('│'))
+        .map(|line| {
+            line.trim_matches('│')
+                .split('│')
+                .map(|cell| cell.trim().to_string())
+                .collect::<Vec<String>>()
+        })
+        .find(|cells| cells.len() == 9 && cells[0] == role && cells[1] == model)
+        .unwrap_or_default()
+}
+
+#[test]
+fn subagent_models_section_counts_escalation_and_effort_in_both_languages() {
+    // 1. 에이전트 정의 (worker 기본 sonnet, default-agent 기본 inherit)
+    let workspace = prepare_fixture_workspace("report-subagents");
+    let agents_dir = workspace.config.agents_dir();
+    fs::create_dir_all(&agents_dir).expect("에이전트 폴더");
+    fs::write(
+        agents_dir.join("worker.md"),
+        "---\nname: \"worker\"\nmodel: sonnet\n---\n# Worker\n",
+    )
+    .expect("worker 정의");
+    fs::write(
+        agents_dir.join("default-agent.md"),
+        "---\nname: default-agent\nmodel: inherit\n---\n",
+    )
+    .expect("default-agent 정의");
+
+    // 2. 적재: 실행 4건 (worker opus 2, worker sonnet 1, default-agent opus 1) + 메인 요청 1건
+    let request = |key: &str, agent: &str, model: &str| ApiRequestRow {
+        source: DataSource::Transcript,
+        request_key: key.to_string(),
+        ts: "2026-11-10T12:00:00.000Z".to_string(),
+        session_id: "sess-sub".to_string(),
+        agent: agent.to_string(),
+        model: model.to_string(),
+        output_tokens: 1000,
+        ..ApiRequestRow::default()
+    };
+    let call = |tool_use_id: &str, detail: &str| ToolCallRow {
+        source: DataSource::Transcript,
+        tool_use_id: tool_use_id.to_string(),
+        ts: "2026-11-10T12:00:00.000Z".to_string(),
+        session_id: "sess-sub".to_string(),
+        agent: "main".to_string(),
+        tool_name: "Agent".to_string(),
+        detail: detail.to_string(),
+        ..ToolCallRow::default()
+    };
+    workspace
+        .store
+        .insert_batch(&IngestBatch {
+            api_requests: vec![
+                request("r1", "worker#aaaaaaa1", "claude-opus-5-5"),
+                request("r2", "worker#aaaaaaa1", "claude-opus-5-5"),
+                request("r3", "worker#aaaaaaa2", "claude-opus-5-5"),
+                request("r4", "worker#bbbbbbb1", "claude-sonnet-5-5"),
+                request("r5", "default-agent#ddddddd1", "claude-opus-5-5"),
+                request("r6", "main", "claude-opus-5-5"),
+            ],
+            tool_calls: vec![
+                call("t1", "worker|opus|high"),
+                call("t2", "worker|opus|xhigh"),
+                call("t3", "worker|opus|medium"),
+                call("t4", "worker|-|-"),
+                call("t5", "default-agent|-|-"),
+                call("t6", "ghost|opus|low"),
+            ],
+            ..IngestBatch::default()
+        })
+        .expect("적재");
+    let report_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("날짜");
+
+    // 3. 한국어 (상향 = worker opus 2건, effort 칸 max/xhigh/high/medium/low/미지정)
+    let korean = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &agents_dir,
+    )
+    .expect("리포트");
+    for expected in [
+        "- 에이전트 실행별 모델 (",
+        "- 합계: 실행 4건, opus 3건 (75.0%), 상향 2건",
+        "## 4. 도구 지연 상위 10",
+    ] {
+        assert!(korean.contains(expected), "누락: {expected}\n{korean}");
+    }
+    assert!(korean.lines().any(|line| {
+        line.starts_with('│') && line.contains("역할") && line.contains("상향")
+    }));
+    assert_eq!(
+        subagent_cells(&korean, "worker", "opus")[2..=6],
+        ["sonnet", "2", "2", "0/1/1/1/0/0", "3.0K"]
+    );
+    assert_eq!(
+        subagent_cells(&korean, "worker", "sonnet")[2..=6],
+        ["sonnet", "1", "0", "0/0/0/0/0/1", "1.0K"]
+    );
+    assert_eq!(
+        subagent_cells(&korean, "default-agent", "opus")[2..=6],
+        ["-", "1", "0", "0/0/0/0/0/1", "1.0K"]
+    );
+    count_aligned_tables(&korean);
+
+    // 4. 영어 (같은 집계)
+    let english = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::En,
+        &agents_dir,
+    )
+    .expect("리포트");
+    for expected in [
+        "- Subagent launches by model (",
+        "- Total: 4 launches, 3 opus (75.0%), 2 escalated",
+    ] {
+        assert!(english.contains(expected), "누락: {expected}\n{english}");
+    }
+    assert!(!english.contains("without details"), "{english}");
+    assert!(!korean.contains("상세 없는 Agent"), "{korean}");
+    assert!(english.lines().any(|line| {
+        line.starts_with('│') && line.contains("Role") && line.contains("Escalated")
+    }));
+    assert_eq!(
+        subagent_cells(&english, "worker", "opus")[2..=6],
+        ["sonnet", "2", "2", "0/1/1/1/0/0", "3.0K"]
+    );
+    count_aligned_tables(&english);
+}
+
+// 실행 수는 등급으로 묶은 뒤 라벨 수 (같은 등급 모델 둘을 쓴 실행도 1건), Agent 상세 행이 없는 역할의 effort 는 `-`
+#[test]
+fn subagent_launch_counts_once_per_family_and_effort_without_details_is_dash() {
+    // 1. worker 실행 1건이 opus 모델 둘을 씁, reviewer 는 Agent 상세 없음, 상세 없는 Agent 호출 2건
+    let workspace = prepare_fixture_workspace("report-subagent-family");
+    let request = |key: &str, agent: &str, model: &str| ApiRequestRow {
+        source: DataSource::Transcript,
+        request_key: key.to_string(),
+        ts: "2026-11-10T12:00:00.000Z".to_string(),
+        session_id: "sess-family".to_string(),
+        agent: agent.to_string(),
+        model: model.to_string(),
+        output_tokens: 1000,
+        ..ApiRequestRow::default()
+    };
+    workspace
+        .store
+        .insert_batch(&IngestBatch {
+            api_requests: vec![
+                request("f1", "worker#aaaaaaa1", "claude-opus-5-5"),
+                request("f2", "worker#aaaaaaa1", "claude-opus-4-1"),
+                request("f3", "reviewer#ccccccc1", "claude-sonnet-5-5"),
+            ],
+            tool_calls: ["worker|opus|high", "", ""]
+                .iter()
+                .enumerate()
+                .map(|(index, detail)| ToolCallRow {
+                    source: DataSource::Transcript,
+                    tool_use_id: format!("tf{index}"),
+                    ts: "2026-11-10T12:00:00.000Z".to_string(),
+                    session_id: "sess-family".to_string(),
+                    agent: "main".to_string(),
+                    tool_name: "Agent".to_string(),
+                    detail: detail.to_string(),
+                    ..ToolCallRow::default()
+                })
+                .collect(),
+            ..IngestBatch::default()
+        })
+        .expect("적재");
+
+    // 2. 실행·상향·effort 칸
+    let report_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("날짜");
+    let english = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::En,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
+    assert_eq!(
+        subagent_cells(&english, "worker", "opus")[3..=5],
+        ["1", "0", "0/0/1/0/0/0"]
+    );
+    assert_eq!(
+        subagent_cells(&english, "reviewer", "sonnet")[3..=5],
+        ["1", "0", "-"]
+    );
+    assert!(
+        english.contains(
+            "- Total: 2 launches, 1 opus (50.0%), 0 escalated, 2 Agent calls without details (not attributed)"
+        ),
+        "{english}"
+    );
+    count_aligned_tables(&english);
+    let korean = build_daily_report(
+        &workspace.store,
+        report_date,
+        ReportLanguage::Ko,
+        &workspace.config.agents_dir(),
+    )
+    .expect("리포트");
+    assert!(
+        korean.contains("상향 0건, 상세 없는 Agent 호출 2건 (미귀속)"),
+        "{korean}"
+    );
+}
+
+#[test]
+fn subagent_models_section_without_launches_is_one_empty_line_in_both_languages() {
+    let input = ReportInput {
+        report_date: NaiveDate::from_ymd_opt(2026, 11, 10).expect("날짜"),
+        usage: vec![ModelUsageRow {
+            model: "claude-opus-5-5".to_string(),
+            agent: "main".to_string(),
+            requests: 3,
+            ..ModelUsageRow::default()
+        }],
+        ..ReportInput::default()
+    };
+    let korean = render_report_markdown(&input, ReportLanguage::Ko);
+    assert!(korean.contains("비용은 추정)\n- 기록 없음\n"), "{korean}");
+    assert!(!korean.contains("- 합계: 실행"), "{korean}");
+    let english = render_report_markdown(&input, ReportLanguage::En);
+    assert!(
+        english.contains("cost is an estimate)\n- No records\n"),
+        "{english}"
+    );
+    assert!(!english.contains("- Total: "), "{english}");
+    assert!(!english.lines().any(|line| line.contains("Escalated")));
 }

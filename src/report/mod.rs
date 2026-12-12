@@ -2,6 +2,7 @@
 //! 일일·주간 에이전트 사용 종합 리포트 (Markdown) 생성·저장·예약.
 
 mod render;
+mod subagents;
 pub mod table;
 #[cfg(test)]
 mod tests;
@@ -20,9 +21,10 @@ use chrono::{
 pub use render::format_count;
 use render::{ReportInput, render_report_markdown};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use subagents::build_subagent_models;
 pub use weekly::{build_weekly_report, format_week_key, parse_week_key, week_start_of};
 
 const TOOL_LATENCY_LIMIT: usize = 10;
@@ -57,10 +59,12 @@ fn local_midnight_utc(day: NaiveDate) -> DateTime<Utc> {
 }
 
 // 3. 리포트 본문 생성 ---------------------------------------------------------
+// agents_dir 는 역할 기본 모델을 읽는 에이전트 정의 폴더 (AppConfig::agents_dir)
 pub fn build_daily_report(
     store: &Store,
     report_date: NaiveDate,
     language: ReportLanguage,
+    agents_dir: &Path,
 ) -> anyhow::Result<String> {
     // 1. 구간 (전일, 당일)
     let previous_date = report_date.pred_opt().unwrap_or(report_date);
@@ -77,6 +81,8 @@ pub fn build_daily_report(
         today: store.query_overview(&start, &end)?,
         previous: store.query_overview(&previous_start, &start)?,
         usage: store.query_model_usage(&start, &end)?,
+        subagent_models: build_subagent_models(store, agents_dir, &start, &end)?,
+        undetailed_agent_calls: store.count_agent_calls_without_detail(&start, &end)?,
         tools: store.query_tool_latency(&start, &end, TOOL_LATENCY_LIMIT)?,
         hooks: store.query_hook_stats(&start, &end)?,
         breaks: store.query_cache_breaks(&start, &end, CACHE_BREAK_LIMIT)?,
@@ -119,7 +125,12 @@ pub fn write_daily_report(
     store: &Store,
     report_date: NaiveDate,
 ) -> anyhow::Result<PathBuf> {
-    let markdown = build_daily_report(store, report_date, config.report.language)?;
+    let markdown = build_daily_report(
+        store,
+        report_date,
+        config.report.language,
+        &config.agents_dir(),
+    )?;
     let date_text = report_date.format("%Y-%m-%d").to_string();
     store_report(config, store, &date_text, &markdown)
 }

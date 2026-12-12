@@ -23,7 +23,7 @@ use crate::core::config::{AppConfig, resolve_tui_state_path};
 use crate::tui::cards::CardId;
 use crate::tui::i18n::Msg;
 use crate::tui::layout::SplitGroup;
-use crate::tui::poller::{AdminAction, PollCommand, QUIET_PANIC};
+use crate::tui::poller::{AdminAction, PollCommand, QUIET_PANIC, ReportRequest};
 use crate::tui::state::{ActiveTab, AppState, ToastLevel, UiCommand, UiMessage};
 use crate::tui::state_writer::{StateWriter, spawn_state_writer};
 use anyhow::Context;
@@ -108,8 +108,10 @@ pub fn run_tui(config: &AppConfig) -> anyhow::Result<TuiExit> {
 
     // 스키마 갱신(쓰기 연결)은 수집 스레드가 최초 수집 전에 하고 실패는 알림으로 돌려보냄 (UI 스레드는 기다리지 않음)
     let (ui_tx, ui_rx) = mpsc::channel::<UiMessage>();
-    let poll_tx =
-        poller::spawn_poller(config.clone(), ui_tx.clone()).context("수집 스레드 시작 실패")?;
+    let poll_tx = poller::spawn_poller(config.clone(), app.tab, ui_tx.clone())
+        .context("수집 스레드 시작 실패")?;
+    let report_tx = poller::spawn_report_worker(config.clone(), ui_tx.clone())
+        .context("리포트 스레드 시작 실패")?;
     let writer = spawn_state_writer(ui_tx.clone()).context("상태 저장 스레드 시작 실패")?;
 
     // 2. 창 핸들 보관과 콘솔 글꼴 (클래식 콘솔만 적용, 가드가 종료 때 원래 글꼴로 복원)
@@ -148,6 +150,7 @@ pub fn run_tui(config: &AppConfig) -> anyhow::Result<TuiExit> {
         &ui_rx,
         &ui_tx,
         &poll_tx,
+        &report_tx,
         &guard.writer,
     );
     let _ = panic::take_hook();
@@ -166,10 +169,13 @@ fn run_event_loop(
     ui_rx: &Receiver<UiMessage>,
     ui_tx: &Sender<UiMessage>,
     poll_tx: &Sender<PollCommand>,
+    report_tx: &Sender<ReportRequest>,
     writer: &StateWriter,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    // 수집 스레드가 알고 있는 보이는 탭 (기동 때 넘긴 값)
+    let mut poller_tab = app.tab;
     while !app.should_quit {
         // 1. 배경 스레드 메시지 반영, 카드 제목 길게 누름 시계, 알림 만료
         while let Ok(message) = ui_rx.try_recv() {
@@ -179,9 +185,14 @@ fn run_event_loop(
         if app.tick(Instant::now()) {
             dirty = true;
         }
+        // 탭이 바뀌면 수집 스레드에 알림 (무거운 패널은 보이는 탭 것만 조회, 알리면 그 탭 패널을 즉시 조회)
+        if app.tab != poller_tab {
+            poller_tab = app.tab;
+            let _ = poll_tx.send(PollCommand::SetTab(poller_tab));
+        }
         // 자정을 넘기면 오늘을 새 날로 옮기고 (오늘 리포트를 보던 중이면 새 날 본문 다시 적재)
         if let Some(command) = app.refresh_today() {
-            dispatch_ui_command(app, command, ui_tx, poll_tx, writer);
+            dispatch_ui_command(app, command, ui_tx, poll_tx, report_tx, writer);
             dirty = true;
         }
         if app
@@ -220,7 +231,7 @@ fn run_event_loop(
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let command = app.handle_key_event(key);
-                    dispatch_ui_command(app, command, ui_tx, poll_tx, writer);
+                    dispatch_ui_command(app, command, ui_tx, poll_tx, report_tx, writer);
                     dirty = true;
                 }
                 Event::Mouse(mouse_event) => {
@@ -231,7 +242,7 @@ fn run_event_loop(
                         || app.column_drag.is_some()
                         || app.scroll_drag.is_some();
                     let command = app.handle_mouse_event(mouse_event);
-                    dispatch_ui_command(app, command, ui_tx, poll_tx, writer);
+                    dispatch_ui_command(app, command, ui_tx, poll_tx, report_tx, writer);
                     // 이동은 강조 대상이 바뀐 때나 카드 이동·길게 누름·끌기 중이었을 때(확정·취소 가능)만 다시 그림
                     let hover_moved = hover_signature(app) != hover_before;
                     if mouse_event.kind != MouseEventKind::Moved || hover_moved || gesture_before {
@@ -241,14 +252,14 @@ fn run_event_loop(
                 // 크기 변경 시 경계·칸 위치가 바뀌므로 카드 이동 취소와 강조 해제, 끌던 폭은 저장
                 Event::Resize(_, _) => {
                     let command = app.handle_resize();
-                    dispatch_ui_command(app, command, ui_tx, poll_tx, writer);
+                    dispatch_ui_command(app, command, ui_tx, poll_tx, report_tx, writer);
                     dirty = true;
                 }
                 _ => {}
             }
             // 다른 실행 요청에 밀린 끌기 확정 저장 (탭 전환 등)
             if mem::take(&mut app.save_pending) {
-                dispatch_ui_command(app, UiCommand::SaveState, ui_tx, poll_tx, writer);
+                dispatch_ui_command(app, UiCommand::SaveState, ui_tx, poll_tx, report_tx, writer);
             }
             if app.should_quit || !event::poll(Duration::ZERO)? {
                 break;
@@ -277,11 +288,13 @@ fn hover_signature(app: &AppState) -> HoverSignature {
 
 // 5. 실행 요청 전달 -----------------------------------------------------------
 // 모든 I/O 는 배경 스레드로, 결과는 UiMessage 로 돌아옴 (창 제어는 즉시 반환 호출)
+// 리포트 본문은 리포트 스레드 하나가 마지막 요청만 만듦 (화살표를 연달아 눌러도 빌드가 쌓이지 않음)
 fn dispatch_ui_command(
     app: &mut AppState,
     command: UiCommand,
     ui_tx: &Sender<UiMessage>,
     poll_tx: &Sender<PollCommand>,
+    report_tx: &Sender<ReportRequest>,
     writer: &StateWriter,
 ) {
     // 0. 리포트용 설정 사본: 리포트 탭은 화면 언어를 따르므로 리포트 언어만 화면 언어로 바꿈 (자정 예약 생성은 config.toml 값 그대로)
@@ -312,9 +325,12 @@ fn dispatch_ui_command(
         }
         UiCommand::LoadReport(date) => {
             // 실시간 여부는 UI 가 지금 오늘로 보는 날 기준 (수집 스레드가 시계를 다시 읽지 않음)
-            let live = date == app.today;
             app.report_lang = app.lang;
-            poller::spawn_report_load(build_report_config(app), ui_tx.clone(), date, live);
+            let _ = report_tx.send(ReportRequest::Daily {
+                date,
+                live: date == app.today,
+                language: app.lang.report_language(),
+            });
         }
         UiCommand::GenerateReport(date) => {
             app.show_toast(
@@ -329,14 +345,12 @@ fn dispatch_ui_command(
             );
         }
         UiCommand::LoadWeeklyReport(week_start) => {
-            let live = week_start == crate::report::week_start_of(app.today);
             app.report_lang = app.lang;
-            poller::spawn_weekly_report_load(
-                build_report_config(app),
-                ui_tx.clone(),
+            let _ = report_tx.send(ReportRequest::Weekly {
                 week_start,
-                live,
-            );
+                live: week_start == crate::report::week_start_of(app.today),
+                language: app.lang.report_language(),
+            });
         }
         UiCommand::GenerateWeeklyReport(week_start) => {
             app.show_toast(
@@ -387,7 +401,7 @@ fn dispatch_ui_command(
                 } else {
                     UiCommand::LoadReport(app.report_date)
                 };
-                dispatch_ui_command(app, reload, ui_tx, poll_tx, writer);
+                dispatch_ui_command(app, reload, ui_tx, poll_tx, report_tx, writer);
             }
         }
     }
@@ -409,14 +423,23 @@ mod tests {
         );
         let (ui_tx, ui_rx) = mpsc::channel::<UiMessage>();
         let (poll_tx, poll_rx) = mpsc::channel::<PollCommand>();
+        let (report_tx, _report_rx) = mpsc::channel::<ReportRequest>();
         let writer = spawn_state_writer(ui_tx.clone()).unwrap();
 
-        dispatch_ui_command(&mut app, UiCommand::RefreshNow, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::RefreshNow,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         dispatch_ui_command(
             &mut app,
             UiCommand::SetWindow(state::WindowKind::Week),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         assert_eq!(poll_rx.try_recv().unwrap(), PollCommand::RefreshNow);
@@ -427,7 +450,14 @@ mod tests {
 
         // 토큰 파일이 없는 임시 폴더: 관리 요청은 즉시 안내 알림으로 끝남
         app.config.data_dir = std::env::temp_dir().join("cm-tui-test-no-token-dir");
-        dispatch_ui_command(&mut app, UiCommand::Reindex, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::Reindex,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         assert_eq!(app.toast.as_ref().unwrap().text, "Reindex requested");
         let reply = ui_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(
@@ -465,10 +495,18 @@ mod tests {
         app.card_layout.set_grid(ActiveTab::Tools, swapped);
         let (ui_tx, ui_rx) = mpsc::channel::<UiMessage>();
         let (poll_tx, _poll_rx) = mpsc::channel::<PollCommand>();
+        let (report_tx, _report_rx) = mpsc::channel::<ReportRequest>();
         let mut writer = spawn_state_writer(ui_tx.clone()).unwrap();
 
         // 요청만 보내고 돌아옴, 합류가 끝나면 파일이 있고 실패 메시지는 없음
-        dispatch_ui_command(&mut app, UiCommand::SaveState, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::SaveState,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         assert!(app.toast.is_none(), "{:?}", app.toast);
         assert_eq!(writer.finish_state_saves(), None);
         let text = std::fs::read_to_string(dir.join("tui.toml")).unwrap();
@@ -483,7 +521,14 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, "x").unwrap();
         app.state_file = blocker.join("tui.toml");
-        dispatch_ui_command(&mut app, UiCommand::SaveState, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::SaveState,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         assert!(app.toast.is_none(), "{:?}", app.toast);
         let unresolved = writer.finish_state_saves();
         let message = ui_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -500,7 +545,14 @@ mod tests {
 
         // 저장 스레드가 이미 끝났다면 요청이 사라지지 않고 바로 오류 알림
         app.toast = None;
-        dispatch_ui_command(&mut app, UiCommand::SaveState, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::SaveState,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         let toast = app.toast.as_ref().unwrap();
         assert_eq!(toast.level, ToastLevel::Error);
         assert!(
@@ -543,11 +595,12 @@ mod tests {
         app.handle_mouse_event(at(MouseEventKind::Drag(MouseButton::Left), grab.x + 3));
         let (ui_tx, ui_rx) = mpsc::channel::<UiMessage>();
         let (poll_tx, _poll_rx) = mpsc::channel::<PollCommand>();
+        let (report_tx, _report_rx) = mpsc::channel::<ReportRequest>();
         let mut writer = spawn_state_writer(ui_tx.clone()).unwrap();
 
         // 이벤트 루프의 Resize 경로와 같은 호출
         let command = app.handle_resize();
-        dispatch_ui_command(&mut app, command, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(&mut app, command, &ui_tx, &poll_tx, &report_tx, &writer);
         assert!(
             app.toast
                 .as_ref()
@@ -619,6 +672,7 @@ mod tests {
         let mut app = AppState::new(config, today);
         let (ui_tx, ui_rx) = mpsc::channel::<UiMessage>();
         let (poll_tx, _poll_rx) = mpsc::channel::<PollCommand>();
+        let report_tx = poller::spawn_report_worker(app.config.clone(), ui_tx.clone()).unwrap();
         let writer = spawn_state_writer(ui_tx.clone()).unwrap();
         let next = || ui_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
@@ -627,6 +681,7 @@ mod tests {
             UiCommand::LoadReport(today),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         let UiMessage::Report { date, body, .. } = next() else {
@@ -640,6 +695,7 @@ mod tests {
             UiCommand::LoadReport(yesterday),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         let UiMessage::Report { body, .. } = next() else {
@@ -655,6 +711,7 @@ mod tests {
             UiCommand::LoadWeeklyReport(this_week),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         let UiMessage::WeeklyReport { body, .. } = next() else {
@@ -666,6 +723,7 @@ mod tests {
             UiCommand::LoadWeeklyReport(last_week),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         let UiMessage::WeeklyReport { body, .. } = next() else {
@@ -680,6 +738,7 @@ mod tests {
             UiCommand::LoadReport(today),
             &ui_tx,
             &poll_tx,
+            &report_tx,
             &writer,
         );
         let UiMessage::Report { body, .. } = next() else {
@@ -695,7 +754,14 @@ mod tests {
         app.tab = ActiveTab::Report;
         app.report_date = today;
         app.lang = Lang::En;
-        dispatch_ui_command(&mut app, UiCommand::SaveState, &ui_tx, &poll_tx, &writer);
+        dispatch_ui_command(
+            &mut app,
+            UiCommand::SaveState,
+            &ui_tx,
+            &poll_tx,
+            &report_tx,
+            &writer,
+        );
         let UiMessage::Report { body, .. } = next() else {
             panic!("report message");
         };

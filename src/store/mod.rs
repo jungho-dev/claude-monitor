@@ -14,6 +14,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS api_requests (
@@ -86,6 +87,9 @@ CREATE TABLE IF NOT EXISTS index_cursors (
 CREATE TABLE IF NOT EXISTS index_backfill_pending (
     marker INTEGER PRIMARY KEY CHECK (marker = 1)
 );
+CREATE TABLE IF NOT EXISTS index_reread_agent_detail (
+    marker INTEGER PRIMARY KEY CHECK (marker = 1)
+);
 CREATE TABLE IF NOT EXISTS daily_reports (
     report_date TEXT PRIMARY KEY,
     generated_at TEXT NOT NULL,
@@ -104,8 +108,19 @@ const API_REQUEST_ADDED_COLUMNS: [(&str, &str); 4] = [
 // 기존 DB 에 덧붙이는 tool_calls 열 (Skill 도구의 스킬 이름)
 const TOOL_CALL_ADDED_COLUMNS: [(&str, &str); 1] = [("detail", "TEXT NOT NULL DEFAULT ''")];
 
-// 도구 호출 승격·이름 교정 재색인 판 (PRAGMA user_version)
-const TOOL_CALL_REINDEX_VERSION: i64 = 2;
+// 도구 호출 승격·이름 교정·Agent 상세 재색인 판 (PRAGMA user_version)
+const TOOL_CALL_REINDEX_VERSION: i64 = 4;
+
+// 조회 인덱스 (이름, 대상): 큰 DB 에서는 하나에 수 초 쓰기 잠금을 잡으므로 serve 기동·index 명령만 만듦
+const QUERY_INDEXES: [(&str, &str); 3] = [
+    ("idx_api_requests_source_ts", "api_requests(source, ts)"),
+    ("idx_tool_calls_name_ts", "tool_calls(tool_name, ts)"),
+    ("idx_hook_events_outcome_ts", "hook_events(outcome, ts)"),
+];
+
+// 쓰기 연결 바쁨 대기, 조회 인덱스 생성 문장만 더 길게
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const INDEX_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 // 1. 색인 커서 ----------------------------------------------------------------
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,9 +148,8 @@ impl Store {
         }
         let mut conn =
             Connection::open(path).with_context(|| format!("DB 열기 실패: {}", path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
-        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA_SQL).context("스키마 생성 실패")?;
         conn.execute_batch(otel_events::SCHEMA_SQL)
             .context("otel_events 스키마 생성 실패")?;
@@ -172,23 +186,30 @@ impl Store {
             }
         }
 
-        // OTLP 선점·가림 이름 행이 있던 DB 는 한 번 재색인
+        // OTLP 선점·가림 이름 행, 상세 없는 Agent 행이 있던 DB 는 새 색인기가 한 번 다시 읽음
+        // (재읽기 표식 테이블은 0.1.4 이하가 모르므로 같이 도는 이전 serve 가 소비하지 못함, 새 색인기가 다 읽은 뒤 지움)
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < TOOL_CALL_REINDEX_VERSION {
-            let has_stale_rows: bool = tx.query_row(
+        let needs_reread = version < TOOL_CALL_REINDEX_VERSION
+            && tx.query_row::<bool, _, _>(
                 "SELECT EXISTS (SELECT 1 FROM tool_calls WHERE source <> 'transcript' \
-                 OR tool_name IN ('mcp_tool', 'skill_tool', 'dynamic_tool', 'other_tool'))",
+                 OR tool_name IN ('mcp_tool', 'skill_tool', 'dynamic_tool', 'other_tool') \
+                 OR (tool_name = 'Agent' AND detail = ''))",
                 [],
                 |row| row.get(0),
             )?;
-            added |= has_stale_rows;
+        if needs_reread {
+            tx.execute(
+                "INSERT OR IGNORE INTO index_reread_agent_detail (marker) VALUES (1)",
+                [],
+            )?;
+        }
+        if version < TOOL_CALL_REINDEX_VERSION {
             tx.execute_batch(&format!(
                 "PRAGMA user_version = {TOOL_CALL_REINDEX_VERSION}"
             ))?;
         }
         if added {
-            // 동시에 도는 이전 바이너리가 빈 커서를 소비해 새 열 없이 다시 색인할 수 있으므로
-            // 대기 표식을 남겨 새 색인기의 다음 실행이 커서를 다시 비움 (consume_index_backfill)
+            // 새 열 백필: 커서를 비우고 대기 표식을 남겨 새 색인기의 다음 실행이 커서를 다시 비움 (consume_index_backfill)
             tx.execute("DELETE FROM index_cursors", [])?;
             tx.execute(
                 "INSERT OR IGNORE INTO index_backfill_pending (marker) VALUES (1)",
@@ -201,6 +222,42 @@ impl Store {
         })
     }
 
+    // 2-1-1. 조회 인덱스 만들기 (serve 기동·index 명령만, TUI 스키마 갱신은 하지 않음)
+    // 없는 인덱스만 만들고 소요를 로그, 이 문장만 바쁨 대기를 늘림 (실패하면 대기를 되돌리고 오류, 다음 호출이 다시 시도)
+    pub fn build_query_indexes(&self) -> anyhow::Result<()> {
+        let guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let existing: Vec<String> = guard
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        guard.busy_timeout(INDEX_BUSY_TIMEOUT)?;
+        let mut built = Ok(());
+        for (name, target) in QUERY_INDEXES {
+            if existing.iter().any(|found| found == name) {
+                continue;
+            }
+            let started = Instant::now();
+            if let Err(err) =
+                guard.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {target}"))
+            {
+                built = Err(anyhow::Error::from(err).context(format!("인덱스 생성 실패: {name}")));
+                break;
+            }
+            eprintln!(
+                "[cm] 조회 인덱스 생성: {name} ({} ms)",
+                started.elapsed().as_millis()
+            );
+        }
+        // 바쁨 대기 복구 (생성 오류 우선, 복구 오류는 로그)
+        let restored = guard
+            .busy_timeout(BUSY_TIMEOUT)
+            .context("바쁨 대기 복구 실패");
+        if let (Err(_), Err(restore_err)) = (&built, &restored) {
+            eprintln!("[cm] {restore_err:#}");
+        }
+        built.and(restored)
+    }
+
     // 2-2. 읽기 전용 연결 열기 (TUI·리포트 조회)
     pub fn open_read_only(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open_with_flags(
@@ -209,6 +266,8 @@ impl Store {
         )
         .with_context(|| format!("DB 읽기 전용 열기 실패: {}", path.display()))?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16384;")?;
+        // TUI 수집 한 주기의 서로 다른 조회문(약 20개)이 기본 16칸 캐시에서 밀려나 매번 다시 준비되지 않도록
+        conn.set_prepared_statement_cache_capacity(32);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -511,13 +570,39 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::query::{CACHE_BREAK_PREVIOUS_SQL, DENY_SOURCE_SQL};
-    use super::{IndexCursor, Store};
+    use super::{BUSY_TIMEOUT, IndexCursor, Store};
     use crate::core::model::{
         ApiRequestRow, DataSource, HookEventRow, HookOutcome, IngestBatch, ToolCallRow,
     };
     use crate::transcript::test_support::unique_temp_dir;
     use rusqlite::{Connection, params};
     use std::sync::Arc;
+
+    // 판 갱신 재읽기 표식 수 (0 또는 1)
+    fn reread_marker_count(store: &Store) -> i64 {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM index_reread_agent_detail",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("재읽기 표식 조회")
+    }
+
+    // 조회 인덱스 중 있는 이름
+    fn query_index_names(store: &Store) -> Vec<String> {
+        store
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' \
+                     AND tbl_name IN ('api_requests', 'tool_calls', 'hook_events')",
+                )?;
+                stmt.query_map([], |row| row.get(0))?.collect()
+            })
+            .expect("인덱스 조회")
+    }
 
     // 1. 오염 잠금 복구 -------------------------------------------------------
     #[test]
@@ -552,7 +637,7 @@ mod tests {
     // 2. 세션 에이전트 인덱스 -------------------------------------------------
     #[test]
     fn schema_has_session_agent_index() {
-        // 1. 구형 인덱스가 남은 DB 준비
+        // 1. 구형 인덱스가 남고 출처·도구 이름·판정 인덱스가 없는 DB 준비
         let dir = unique_temp_dir("store-index");
         let db_path = dir.join("index.db");
         let store = Store::open_store(&db_path).expect("저장소 열기");
@@ -565,18 +650,27 @@ mod tests {
             .expect("구형 인덱스 생성");
         drop(store);
 
-        // 2. 재열기 후 인덱스 교체 확인
+        // 2. 재열기 (TUI 스키마 갱신 경로): 구형 인덱스만 교체, 조회 인덱스는 만들지 않음
+        let added = [
+            "idx_api_requests_source_ts",
+            "idx_tool_calls_name_ts",
+            "idx_hook_events_outcome_ts",
+        ];
         let store = Store::open_store(&db_path).expect("저장소 재열기");
-        let names: Vec<String> = store
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'api_requests'",
-                )?;
-                stmt.query_map([], |row| row.get(0))?.collect()
-            })
-            .expect("인덱스 조회");
+        let names = query_index_names(&store);
         assert!(names.contains(&"idx_api_requests_session_agent".to_string()));
         assert!(!names.contains(&"idx_api_requests_session".to_string()));
+        for name in added {
+            assert!(!names.contains(&name.to_string()), "{name}: {names:?}");
+        }
+
+        // 3. 쓰기 경로 (serve·index): 조회 인덱스 추가, 다시 불러도 그대로
+        store.build_query_indexes().expect("조회 인덱스");
+        store.build_query_indexes().expect("조회 인덱스 재호출");
+        let names = query_index_names(&store);
+        for name in added {
+            assert!(names.contains(&name.to_string()), "{name}: {names:?}");
+        }
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1095,19 +1189,23 @@ mod tests {
             })
             .expect("OTLP 적재");
 
-        // 2. 재열기: 승격 판 이전이면 표식을 한 번 심음 (판 기록 후 재열기는 심지 않음)
+        // 2. 재열기: 승격 판 이전이면 재읽기 표식을 한 번 심음 (판 기록 후 재열기는 심지 않음, 열 백필 표식은 없음)
         drop(store);
         let store = Store::open_store(&db_path).expect("판 갱신 열기");
-        assert!(!store.consume_index_backfill().expect("새 DB 는 판만 기록"));
+        assert_eq!(reread_marker_count(&store), 0, "새 DB 는 판만 기록");
         store
             .with_conn(|conn| conn.execute_batch("PRAGMA user_version = 0"))
             .expect("이전 판 흉내");
         drop(store);
         let store = Store::open_store(&db_path).expect("이전 판 열기");
-        assert!(store.consume_index_backfill().expect("표식 소비"));
+        assert_eq!(reread_marker_count(&store), 1);
+        assert!(!store.consume_index_backfill().expect("열 백필 표식 없음"));
+        store
+            .with_conn(|conn| conn.execute_batch("DELETE FROM index_reread_agent_detail"))
+            .expect("색인기의 표식 지움 흉내");
         drop(store);
         let store = Store::open_store(&db_path).expect("재열기");
-        assert!(!store.consume_index_backfill().expect("두 번째 소비"));
+        assert_eq!(reread_marker_count(&store), 0, "두 번째 열기");
 
         // 3. 같은 id 의 기록 행: 신규 0건, 출처·에이전트 승격, OTLP 값 유지
         let counts = store
@@ -1141,6 +1239,66 @@ mod tests {
                 Some(6)
             )
         );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // 12-1. Agent 상세 백필 ---------------------------------------------------
+    #[test]
+    fn old_db_with_empty_agent_detail_plants_backfill_and_reindex_fills_detail() {
+        // 1. 상세 없는 Agent 행 (이전 판 빌드가 적재한 행)
+        let dir = unique_temp_dir("store-agent-detail");
+        let db_path = dir.join("agent.db");
+        let store = Store::open_store(&db_path).expect("저장소 열기");
+        let agent_row = ToolCallRow {
+            source: DataSource::Transcript,
+            tool_use_id: "toolu_AG".to_string(),
+            ts: "2026-11-22T01:00:00.000Z".to_string(),
+            session_id: "sess-ag".to_string(),
+            agent: "main".to_string(),
+            tool_name: "Agent".to_string(),
+            ..ToolCallRow::default()
+        };
+        store
+            .insert_batch(&IngestBatch {
+                tool_calls: vec![agent_row.clone()],
+                ..IngestBatch::default()
+            })
+            .expect("적재");
+
+        // 2. 판 3 DB (이전 바이너리가 표식을 소비한 뒤) 를 열면 재읽기 표식을 한 번 심음
+        assert_eq!(reread_marker_count(&store), 0, "새 DB 표식 없음");
+        store
+            .with_conn(|conn| conn.execute_batch("PRAGMA user_version = 3"))
+            .expect("이전 판 흉내");
+        drop(store);
+        let store = Store::open_store(&db_path).expect("이전 판 열기");
+        assert_eq!(reread_marker_count(&store), 1);
+        let version: i64 = store
+            .with_conn(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get(0)))
+            .expect("판 조회");
+        assert_eq!(version, 4);
+
+        // 3. 다시 읽은 같은 id 의 상세가 빈 상세를 채움
+        store
+            .insert_batch(&IngestBatch {
+                tool_calls: vec![ToolCallRow {
+                    detail: "worker|opus|high".to_string(),
+                    ..agent_row
+                }],
+                ..IngestBatch::default()
+            })
+            .expect("재색인 적재");
+        let stored: String = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT detail FROM tool_calls WHERE tool_use_id = 'toolu_AG'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("저장값 조회");
+        assert_eq!(stored, "worker|opus|high");
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1215,10 +1373,41 @@ mod tests {
             .expect("이전 판 흉내");
         drop(store);
         let store = Store::open_store(&db_path).expect("이전 판 열기");
-        assert!(store.consume_index_backfill().expect("표식 소비"));
+        assert_eq!(reread_marker_count(&store), 1);
+        store
+            .with_conn(|conn| conn.execute_batch("DELETE FROM index_reread_agent_detail"))
+            .expect("색인기의 표식 지움 흉내");
         drop(store);
         let store = Store::open_store(&db_path).expect("재열기");
-        assert!(!store.consume_index_backfill().expect("두 번째 소비"));
+        assert_eq!(reread_marker_count(&store), 0, "두 번째 열기");
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // 14. 조회 인덱스 실패 뒤 바쁨 대기 복구 ----------------------------------
+    #[test]
+    fn failed_query_index_build_restores_busy_timeout() {
+        // 1. 판정 열 없는 hook_events (세 번째 인덱스 실패)
+        let dir = unique_temp_dir("store-index-fail");
+        let store = Store::open_store(&dir.join("fail.db")).expect("저장소 열기");
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE hook_events; CREATE TABLE hook_events (id INTEGER PRIMARY KEY);",
+                )
+            })
+            .expect("판정 열 제거");
+
+        // 2. 생성 오류 반환, 바쁨 대기는 기본값
+        let err = store.build_query_indexes().expect_err("인덱스 생성 실패");
+        assert!(
+            format!("{err:#}").contains("idx_hook_events_outcome_ts"),
+            "{err:#}"
+        );
+        let busy_ms: i64 = store
+            .with_conn(|conn| conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)))
+            .expect("바쁨 대기 조회");
+        assert_eq!(busy_ms, BUSY_TIMEOUT.as_millis() as i64);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }

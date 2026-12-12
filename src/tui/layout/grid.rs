@@ -322,11 +322,7 @@ pub fn plan_lines(grid: &TabGrid, slots: &[CardSlot], width: u16, height: u16) -
     let fixed_sum: u32 = visible.iter().map(|index| fixed_rows[*index]).sum();
     let spare = u32::from(height).saturating_sub(fixed_sum);
     let fill_count = visible.iter().filter(|index| drafts[**index].fill).count() as u32;
-    let share = if fill_count == 0 {
-        0
-    } else {
-        spare / fill_count
-    };
+    let share = spare.checked_div(fill_count).unwrap_or(0);
     let mut lines = Vec::with_capacity(visible.len());
     let mut fill_seen = 0u32;
     for index in &visible {

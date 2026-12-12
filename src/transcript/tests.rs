@@ -1,6 +1,7 @@
 //! transcript/tests.rs
 //! 합성 기록 색인 단위 시험 (최초 읽기, 재실행, 이어 읽기, 훅 거부 판독).
 
+use super::files::discover_transcript_files;
 use super::lines::{TranscriptLine, parse_denial_text};
 use super::test_support::prepare_fixture_workspace;
 use super::{index_transcripts_once, run_indexer_loop};
@@ -473,6 +474,213 @@ fn shrunk_file_below_read_offset_is_reindexed_from_start() {
         })
         .expect("msg_S");
     assert_eq!(stored, 1);
+}
+
+// 8-1. Agent 도구 상세 --------------------------------------------------------
+// 명시한 model·effort, 생략한 값(-), 식별자가 아닌 값(버림), subagent_type 없음(빈 상세)
+const AGENT_CALL_TRANSCRIPT: &str = concat!(
+    r#"{"type":"assistant","timestamp":"2026-11-10T13:00:00.000Z","sessionId":"sess-agent","message":{"content":["#,
+    r#"{"type":"tool_use","id":"toolu_AG1","name":"Agent","input":{"subagent_type":"worker","model":"opus","effort":"high","prompt":"x"}},"#,
+    r#"{"type":"tool_use","id":"toolu_AG2","name":"Agent","input":{"prompt":"x","subagent_type":"worker"}},"#,
+    r#"{"type":"tool_use","id":"toolu_AG3","name":"Agent","input":{"subagent_type":"rm -rf /","model":"sonnet"}},"#,
+    r#"{"type":"tool_use","id":"toolu_AG4","name":"Agent","input":{"prompt":"x"}}"#,
+    r#"]}}"#,
+    "\n"
+);
+
+#[test]
+fn agent_tool_call_detail_holds_type_model_and_effort() {
+    // 1. 색인 (Agent 호출 4건)
+    let workspace = prepare_fixture_workspace("agent-detail");
+    let folder = workspace.projects_dir.join("agent-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    fs::write(folder.join("sess-agent.jsonl"), AGENT_CALL_TRANSCRIPT).expect("Agent 기록 쓰기");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("색인");
+
+    // 2. 상세 (명시 값과 생략 값, 식별자 아닌 type 은 빈 상세)
+    let details: Vec<(String, String)> = workspace
+        .store
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT tool_use_id, detail FROM tool_calls WHERE tool_use_id LIKE 'toolu_AG%' ORDER BY tool_use_id",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .expect("상세 조회");
+    let text = |id: &str, detail: &str| (id.to_string(), detail.to_string());
+    assert_eq!(
+        details,
+        vec![
+            text("toolu_AG1", "worker|opus|high"),
+            text("toolu_AG2", "worker|-|-"),
+            text("toolu_AG3", ""),
+            text("toolu_AG4", ""),
+        ]
+    );
+
+    // 3. 구간 집계 (빈 상세 제외, 같은 상세는 묶음)
+    let counted = workspace
+        .store
+        .query_agent_call_details(SINCE, UNTIL)
+        .expect("집계");
+    assert_eq!(
+        counted,
+        vec![
+            ("worker|-|-".to_string(), 1),
+            ("worker|opus|high".to_string(), 1),
+        ]
+    );
+}
+
+// 8-2. 판 갱신 재읽기 ---------------------------------------------------------
+// 이전 바이너리가 열 백필 표식을 소비하고 커서를 다시 채워도 새 색인기가 빈 Agent 상세를 채우고 표식을 한 번만 지움
+#[test]
+fn version_bump_reread_fills_agent_detail_after_old_binary_consumed_backfill() {
+    // 1. 이전 바이너리(0.1.4) 가 남긴 DB 흉내: Agent 상세가 빈 행, 파일과 일치하는 커서, 판 3
+    let workspace = prepare_fixture_workspace("agent-reread");
+    let folder = workspace.projects_dir.join("agent-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    fs::write(folder.join("sess-agent.jsonl"), AGENT_CALL_TRANSCRIPT).expect("Agent 기록 쓰기");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("최초 색인");
+    let expected = workspace
+        .store
+        .query_agent_call_details(SINCE, UNTIL)
+        .expect("집계");
+    assert_eq!(expected.len(), 2);
+    workspace
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tool_calls SET detail = '' WHERE tool_name = 'Agent'; PRAGMA user_version = 3;",
+            )
+        })
+        .expect("이전 판 흉내");
+    let marker_count = |store: &crate::store::Store| -> i64 {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM index_reread_agent_detail",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("표식 조회")
+    };
+
+    // 2. 새 바이너리 열기 (TUI 스키마 갱신과 같은 경로): 재읽기 표식을 심음
+    let db_path = workspace.root.join("data").join("cm.sqlite");
+    let upgraded = crate::store::Store::open_store(&db_path).expect("업그레이드 열기");
+    assert_eq!(marker_count(&upgraded), 1);
+
+    // 3. 같이 도는 이전 serve 의 표식 소비 (커서는 이미 파일과 일치)
+    upgraded
+        .with_conn(|conn| conn.execute_batch("DELETE FROM index_backfill_pending"))
+        .expect("이전 소비 흉내");
+    assert!(
+        upgraded
+            .query_agent_call_details(SINCE, UNTIL)
+            .expect("빈 집계")
+            .is_empty()
+    );
+
+    // 4. 새 색인기: 커서를 무시하고 전체를 다시 읽어 상세를 채우고 표식을 지움 (새 행 0건)
+    let reread = index_transcripts_once(&workspace.config, &upgraded).expect("재읽기");
+    assert_eq!(reread.files_changed, 3);
+    assert_eq!(reread.counts.tool_calls, 0);
+    assert_eq!(
+        upgraded
+            .query_agent_call_details(SINCE, UNTIL)
+            .expect("채운 집계"),
+        expected
+    );
+    assert_eq!(marker_count(&upgraded), 0);
+
+    // 5. 한 번만: 그 다음 실행은 조용하고 재열기는 표식을 다시 심지 않음
+    let after = index_transcripts_once(&workspace.config, &upgraded).expect("이후 실행");
+    assert_eq!(after.files_changed, 0);
+    drop(upgraded);
+    let reopened = crate::store::Store::open_store(&db_path).expect("재열기");
+    assert_eq!(marker_count(&reopened), 0);
+}
+
+// 8-3. 판 갱신 재읽기 실패 ----------------------------------------------------
+#[test]
+fn failed_reread_run_keeps_marker_until_a_run_completes() {
+    // 1. 이전 판 DB 흉내 (빈 Agent 상세, 판 3) 후 열어 표식 심음
+    let workspace = prepare_fixture_workspace("agent-reread-fail");
+    let folder = workspace.projects_dir.join("agent-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    fs::write(folder.join("sess-agent.jsonl"), AGENT_CALL_TRANSCRIPT).expect("Agent 기록 쓰기");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("최초 색인");
+    workspace
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE tool_calls SET detail = '' WHERE tool_name = 'Agent'; PRAGMA user_version = 3;",
+            )
+        })
+        .expect("이전 판 흉내");
+    let db_path = workspace.root.join("data").join("cm.sqlite");
+    let upgraded = crate::store::Store::open_store(&db_path).expect("업그레이드 열기");
+    let marker_count = |store: &crate::store::Store| -> i64 {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM index_reread_agent_detail",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("표식 조회")
+    };
+    assert_eq!(marker_count(&upgraded), 1);
+
+    // 2. 커서 저장 실패로 재읽기 실행 실패: 표식 유지
+    upgraded
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE index_cursors RENAME TO index_cursors_saved; \
+                 CREATE TABLE index_cursors (path TEXT PRIMARY KEY);",
+            )
+        })
+        .expect("커서 표 고장 흉내");
+    index_transcripts_once(&workspace.config, &upgraded).expect_err("재읽기 실패");
+    assert_eq!(marker_count(&upgraded), 1);
+
+    // 3. 복구 뒤 다음 실행이 상세를 채우고 표식을 지움
+    upgraded
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE index_cursors; ALTER TABLE index_cursors_saved RENAME TO index_cursors;",
+            )
+        })
+        .expect("커서 표 복구");
+    index_transcripts_once(&workspace.config, &upgraded).expect("재읽기");
+    assert_eq!(marker_count(&upgraded), 0);
+    assert_eq!(
+        upgraded
+            .query_agent_call_details(SINCE, UNTIL)
+            .expect("채운 집계")
+            .len(),
+        2
+    );
+}
+
+// 8-4. 기록 폴더 읽기 실패 ----------------------------------------------------
+// 루트 읽기 실패는 빈 목록 대신 오류
+#[test]
+fn unreadable_transcript_root_is_an_error_not_an_empty_list() {
+    let workspace = prepare_fixture_workspace("root-unreadable");
+    let not_a_dir = workspace.root.join("not-a-dir.jsonl");
+    fs::write(&not_a_dir, "{}\n").expect("파일 쓰기");
+    let err = discover_transcript_files(&not_a_dir, 0).expect_err("루트 읽기 실패");
+    assert!(
+        format!("{err:#}").contains("기록 폴더 읽기 실패"),
+        "{err:#}"
+    );
+    let found = discover_transcript_files(&workspace.projects_dir, 0).expect("읽기 성공");
+    assert!(!found.is_empty());
 }
 
 // 9. Skill 도구 입력 ----------------------------------------------------------

@@ -212,6 +212,23 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
             },
         );
 
+        // 7-1. 조회 인덱스 배경 생성 (기동 대기 밖)
+        let index_db_path = ctx.config.data_dir.join(DB_FILE_NAME);
+        let index_thread = thread::Builder::new()
+            .name("cm-query-index".to_string())
+            .spawn(move || {
+                let built = Store::open_store(&index_db_path)
+                    .and_then(|index_store| index_store.build_query_indexes());
+                if let Err(err) = built {
+                    eprintln!(
+                        "[cm] 조회 인덱스 생성 실패 (serve 계속, 다음 기동 때 다시 시도): {err:#}"
+                    );
+                }
+            });
+        if let Err(err) = index_thread {
+            eprintln!("[cm] 조회 인덱스 스레드 생성 실패 (serve 계속): {err}");
+        }
+
         // 8. 종료 신호와 작업 감독
         let notice_ctx = Arc::clone(&ctx);
         let notify = move |text: &str| {

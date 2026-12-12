@@ -407,7 +407,7 @@ fn read_skill_files(claude_home: &Path, inventory: &mut Inventory) {
 
 // 10. 머리글 해석 -------------------------------------------------------------
 /// `---` 사이 `key: value` 줄을 읽음 (따옴표 제거, 들여쓴 이어짐 줄은 공백으로 이음).
-fn parse_frontmatter(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_frontmatter(text: &str) -> HashMap<String, String> {
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim_end) != Some("---") {

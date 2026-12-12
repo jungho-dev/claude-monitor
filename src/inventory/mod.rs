@@ -2,7 +2,7 @@
 //! 흩어진 에이전트 설정 (훅, MCP, 에이전트, 스킬, env 키) 중앙 목록과 진단.
 
 mod doctor;
-mod load;
+pub(crate) mod load;
 
 #[cfg(test)]
 mod tests;

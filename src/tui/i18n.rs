@@ -1233,12 +1233,12 @@ mod tests {
         }
         // 값을 빼면 문구가 같은 항목은 없음 (영어는 한글 없음)
         for (index, (en, ko)) in english.iter().zip(&korean).enumerate() {
-            let has_hangul = |text: &str| {
+            let has_korean = |text: &str| {
                 text.chars()
                     .any(|letter| ('\u{AC00}'..='\u{D7A3}').contains(&letter))
             };
-            assert!(!has_hangul(en), "{index}: {en}");
-            assert!(has_hangul(ko), "{index}: {ko}");
+            assert!(!has_korean(en), "{index}: {en}");
+            assert!(has_korean(ko), "{index}: {ko}");
         }
     }
 

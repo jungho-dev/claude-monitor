@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_hangul_table_like_script() {
+    fn renders_korean_table_like_script() {
         let lines = render_box_table(
             &["순서", "모델", "요청", "캐시 적중률"],
             &[

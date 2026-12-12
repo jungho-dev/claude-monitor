@@ -80,6 +80,7 @@ pub struct IndexerConfig {
 pub struct ReportConfig {
     pub enabled: bool,
     pub dir: Option<PathBuf>,
+    pub agents_dir: Option<PathBuf>,
     pub run_hour: u32,
     pub language: ReportLanguage,
 }
@@ -194,6 +195,7 @@ impl Default for ReportConfig {
         Self {
             enabled: true,
             dir: None,
+            agents_dir: None,
             run_hour: 0,
             language: ReportLanguage::En,
         }
@@ -392,6 +394,14 @@ impl AppConfig {
             None => self.data_dir.join("reports"),
         }
     }
+
+    /// 리포트가 에이전트 기본 모델 (머릿글 model) 을 읽는 에이전트 정의 폴더.
+    pub fn agents_dir(&self) -> PathBuf {
+        match &self.report.agents_dir {
+            Some(dir) => dir.clone(),
+            None => self.claude_home.join("agents"),
+        }
+    }
 }
 
 // 13. 설정 검증 ---------------------------------------------------------------
@@ -560,6 +570,27 @@ mod tests {
         let default_file = ConfigFile::default();
         assert_eq!(default_file.report.language, ReportLanguage::En);
         assert!(toml::from_str::<ConfigFile>("[report]\nlanguage = \"fr\"").is_err());
+    }
+
+    // 4-2. 에이전트 정의 폴더 키 ----------------------------------------------
+    #[test]
+    fn agents_dir_defaults_to_claude_home_and_accepts_override() {
+        let mut config = AppConfig {
+            data_dir: PathBuf::from("data"),
+            claude_home: PathBuf::from("claude"),
+            ports: PortConfig::default(),
+            gateway: GatewayConfig::default(),
+            hooks: HookConfig::default(),
+            indexer: IndexerConfig::default(),
+            report: ReportConfig::default(),
+            power: PowerConfig::default(),
+            source_path: None,
+        };
+        assert_eq!(config.agents_dir(), PathBuf::from("claude").join("agents"));
+        let file: ConfigFile =
+            toml::from_str("[report]\nagents_dir = \"C:/defs/agents\"").expect("agents_dir 파싱");
+        config.report = file.report;
+        assert_eq!(config.agents_dir(), PathBuf::from("C:/defs/agents"));
     }
 
     // 5. 비루프백 중계 대상 거부 ----------------------------------------------

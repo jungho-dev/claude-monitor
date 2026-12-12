@@ -290,6 +290,24 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
         state
             .tool_names
             .insert(tool_use_id.clone(), tool_name.clone());
+        // Skill 은 스킬 이름, Agent 는 <subagent_type>|<model>|<effort> (생략한 값은 -)
+        let detail = match (tool_name.as_str(), block.input.as_ref()) {
+            ("Skill", Some(input)) => input.skill.clone(),
+            ("Agent", Some(input)) if !input.subagent_type.is_empty() => {
+                let model = if input.model.is_empty() {
+                    "-"
+                } else {
+                    &input.model
+                };
+                let effort = if input.effort.is_empty() {
+                    "-"
+                } else {
+                    &input.effort
+                };
+                format!("{}|{model}|{effort}", input.subagent_type)
+            }
+            _ => String::new(),
+        };
         state.tool_calls.push(ToolCallRow {
             source: DataSource::Transcript,
             tool_use_id: tool_use_id.clone(),
@@ -300,15 +318,7 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
             duration_ms: None,
             is_error: false,
             error_kind: String::new(),
-            detail: if tool_name == "Skill" {
-                block
-                    .input
-                    .as_ref()
-                    .map(|input| input.skill.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            detail,
         });
     }
 

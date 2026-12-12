@@ -75,9 +75,10 @@ claude-monitor/
 │   ├── report/
 │   │   ├── mod.rs : daily and weekly report build, store, file write, schedule
 │   │   ├── render.rs : aggregates to Markdown (Korean or English by report.language) with box tables, rule-based suggestions
+│   │   ├── subagents.rs : subagent launches by model for the daily report: launches, output, and cost per role and model from the transcript `<role>#<id>` rows, role default model from the agent definition frontmatter (report.agents_dir), escalation versus the default, effort counts from the Agent tool calls
 │   │   ├── text.rs : phrase table per report language with placeholder fill
 │   │   ├── weekly.rs : ISO week (Monday to Sunday) input collection, week key format and parse, weekly Markdown
-│   │   ├── table.rs : light box-table renderer (Hangul width 2) and pipe-table to box-table conversion
+│   │   ├── table.rs : light box-table renderer (Korean width 2) and pipe-table to box-table conversion
 │   │   └── tests.rs : index to aggregate to report flow, schedule time
 │   ├── inventory/
 │   │   ├── mod.rs : hook, MCP, agent, skill, and env-key inventory types, doctor entry
@@ -100,7 +101,7 @@ claude-monitor/
 │       ├── state_writer.rs : state writer thread: channel of save requests coalesced to the latest per path, flush and join on drop (waits at most 5 seconds, then reports it so the terminal guard warns on stderr), failures sent back as UiMessage::StateSaveFailed
 │       ├── i18n.rs : message catalog with English and Korean text per entry (default English), format functions for texts with values, help rows
 │       ├── mouse.rs : hover, click, title press, row height, card width, and column width boundary drag, grid card move preview and commit, wheel, scrollbar track click and thumb drag; a move without a button, a new press, a tab switch, or a resize ends every drag like a release, and a moved drag saves
-│       ├── poller.rs : background collection (Store::open_store schema upgrade before the first collection, failure sent as an error toast; heavy panels every 10 s, including project, skill, and attribution inputs; the latest limit snapshot for the cache timer card comes with every poll), settings, daily and weekly report, and admin-request threads
+│       ├── poller.rs : background collection (Store::open_store schema upgrade before the first collection, failure sent as an error toast; light queries repeated only on a `PRAGMA data_version` change, a command, or every 10 s; heavy panels every 10 s for the visible tab only, including project, skill, and attribution inputs, with model and agent stats from one request scan; queued commands drained into one refresh; the latest limit snapshot for the cache timer card comes with the light queries), server-status thread (every 2 s, off the snapshot path), settings and admin-request threads, one report thread for daily and weekly bodies (newest pending request only, one reused read-only connection)
 │       ├── format.rs : number, time, and token formats, display-width fitting, card title segment fitting
 │       ├── sort.rs : sortable table column state
 │       ├── theme.rs : dark palette (the pinned state has its own fill, apart from warn; every event kind, including API, has its own indexed color apart from the accent)
@@ -157,6 +158,7 @@ claude-monitor/
     - With `power.enabled` (the default), a plain OS thread `cm-power` ticks every 5 seconds; `SetThreadExecutionState` binds the sleep postponement to the calling thread, so this one thread both sets and clears it.
     - At start the thread loads the stored standby gaps back into the ledger, and each new gap is written to `standby_gaps` by a short-lived `cm-power-save` thread, so database contention never delays a tick.
     - When that restore fails, the ledger keeps counting from 1, so the first gap save re-reads the stored max id before it records the next gap, and ids never overlap the stored rows.
+    - After the servers start, a plain OS thread `cm-query-index` builds the missing query indexes over its own database connection and ends (see Data Store, Migration).
 3. **Failure isolation**
     - The release profile sets `panic = "unwind"` so a panic stays inside one task.
     - Every accepted connection is its own tokio task, so a handler panic ends that connection only.
@@ -322,6 +324,80 @@ sequenceDiagram
 
 ---
 
+## Hook Rewrite Rules
+
+1. **cat**
+    - `cat <files>` becomes `bat --plain --paging=never <files>`.
+    - It is left alone when there are no arguments, an argument starts with `-`, or a redirection is present.
+    - A command that contains `>|` (the noclobber-override redirection) is never rewritten.
+2. **ls**
+    - `ls` becomes `eza` when every flag is one of `-l -a -la -al -lh -lah -alh -1 -A -h`; `h` is dropped, `A` becomes `a`, and `.` is added when no path is given.
+3. **eza**
+    - A pathless `eza` with only flags gets ` .` appended.
+4. **git diff**
+    - `git diff` gets ` | delta` appended.
+    - It is left alone with summary flags (`--stat`, `--shortstat`, `--numstat`, `--name-only`, `--name-status`, `--quiet`, `--exit-code`, `--check`, `--summary`, `--no-patch`, `-s`), `--no-index`, a redirection, an existing pipe, or a directly following `&&` or `||` (a pipe would replace the exit code).
+5. **grep**
+    - `grep`, `egrep`, and `fgrep` become `rg --path-separator //` with flags of the same meaning: `-c` gets `--include-zero`, `-L` becomes `--files-without-match`, `-s` `--no-messages`, `-h` `--no-filename`, `-R` `-L`, `--include`, `--exclude`, and `--exclude-dir` become `-g` globs, `-r`, `-E`, `-G`, and `-I` are dropped, and two or more targets get `-j1` to keep grep's file order.
+    - `//` is the Git Bash form of `/`, because MSYS turns a bare `/` argument into the Git install path.
+    - A basic (BRE) pattern is translated to rg syntax (`\|` becomes `|`, a bare `+` becomes `\+`) and single-quoted; a pattern with `$` gets `--crlf` so `$` still matches before a CRLF line end.
+    - `-r` with no path searches `.`; rg then skips `.gitignore`d and hidden files, which `grep -r` would search, and the note says so.
+    - It is left alone (grep runs as written) for any other flag (`-P`, `-f`, `-z`, `-b`, and the rest), a shell variable in the pattern, `\<`, `\>`, back references, or another escape whose meaning differs, `^` or `$` in the middle of a basic pattern, a leading `*`, a backslash or nested `[` inside a bracket expression, and no path without piped or redirected input.
+    - rg keeps the `\r` of CRLF lines in its output, while Git Bash `grep` reads in text mode and drops it.
+6. **Everything else**
+    - Commands are split on `&&`, `||`, `;`, and `|`, and each part is converted on its own.
+    - One `cat` or `ls` part that cannot be converted leaves the whole command untouched.
+    - Newlines, heredocs, backticks, `$(`, `$'`, `${`, `[[`, `case`, process substitution, unbalanced quotes, comments, `&`, parentheses, unquoted braces, non-ASCII whitespace, unquoted non-ASCII text, and a trailing backslash leave it untouched too.
+    - Flags are judged on the unquoted value, so `ls "-s" src` counts as the unsupported flag `-s`.
+    - `find` and other commands are never rewritten, and the guard always re-checks the final command.
+    - The rewritten commands need `bat`, `eza`, `delta`, and `rg` on the PATH of the machine that runs Claude Code.
+
+---
+
+## Dashboard Views
+
+1. **Refresh model**
+    - A background thread checks `cm.sqlite` read-only every 2 seconds and repeats the light queries (KPIs, trends, event feed, limit snapshot) only when another connection has committed (`PRAGMA data_version`) or 10 seconds have passed.
+    - The heavy panels (tools, hooks, model stats, agent stats, cache breaks, projects, skills, attribution) refresh every 10 seconds and only for the visible tab; the first read, a window change, a tab switch, and `r` refresh at once, and commands queued during a read collapse into one refresh.
+    - Server status comes from its own thread every 2 seconds, and report bodies come from one report thread that keeps one read-only connection and builds only the newest pending request.
+    - The screen is redrawn only when something changed, and at least once per second.
+    - At start the dashboard opens an existing database once with a write connection so an older schema is upgraded before the read-only reads begin; this runs on the poller thread before the first collection, a failure shows an error toast, and it never creates a database.
+2. **Overview**
+    - From top to bottom: the server-status card; a row of five KPI cards (requests, tokens, cache hit, tools, hooks) plus the hook rewrite effect card (the net effect, saved time today minus the estimated deny loss, in its first line; the saved time and the estimated loss in its second); a row of two per-minute sparkline cards (requests and output tokens); a row of three chart cards; and the live event feed with the event detail beside it.
+    - The chart row holds a line graph of requests, tool calls, and hook denials per minute over the last 60 minutes, a bar chart of the token mix (input, output, cache read, cache write) in the selected window, and a bar chart of the most-called tools with an `!N` error mark.
+    - A row whose cards do not fit the width wraps onto the next line without dropping a card; when the height runs short the chart row hides first and then the trend row, and hidden rows keep their arrangement and return when the terminal grows.
+    - The server-status card marks each port with a dot: a filled green dot when it listens, a hollow dot when it is turned off or unknown, and a hollow bold red dot when it should listen but does not.
+    - The cache hit line of the cache timer card marks ` !` below 80 % and ` !!` below 50 %, and the card dims a status line snapshot older than 30 minutes.
+    - The event feed also shows the stored OTLP events (compaction, subagent completion, API error, permission decision, and permission mode change) with their own tags; a hook row shows route, guard, and detail in the name cell and its verdict in the agent cell.
+3. **Tools and hooks tabs**
+    - Tools: a per-tool table (Tool, Calls, Errors, Avg, Max, Total, Err %, Share) with a detail card.
+    - Hooks: a per-route and guard table (Route, Guard, Verdict, Detail, Count, Avg, Total, Saved, Share) with a detail card.
+4. **Models and agents tabs**
+    - Models: a per-model table (requests, sessions, agent types, input, output, cache read and write tokens, cache hit ratio, average and total wait, estimated cost, last seen, tokens per request) with a detail card (including the 5-minute and 1-hour cache write split and the agents by cost), the cache-break candidates, and a cache timer card built from the latest status line snapshot; the cache timer card is hidden when its card is too short.
+    - Agents: a per-agent-type table (runs, requests, sessions, tokens, estimated cost, wait, tool calls, errors, top model, last seen) with a detail card; every agent defined in `~/.claude/agents` and every Claude Code built-in agent (`general-purpose`, `statusline-setup`, `claude-code-guide`, plus `Explore` and `Plan` unless `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` is `1` or `true` in the `settings.json` env) is listed, and one with no calls in the window shows 0.
+5. **Settings, projects, skills, report tabs**
+    - Settings: hooks, MCP servers, agents, and diagnostics as table cards with the same header sort and draggable columns; the allow list, load warnings, and the skill and env summary continue below the table rows as auxiliary lines, and a diagnostic's fix hint stays in its message cell.
+    - Projects: a project and branch table (requests, sessions, tokens, cache writes, estimated cost, last seen, wait, tokens per request) with a detail card, and an attribution table of cost by skill, MCP server, plugin, agent, or model; `d` cycles the dimension and the choice is saved in the state file; the table needs the OTLP metrics.
+    - Skills: one table that merges the installed skills, the `Skill` tool calls, and the OTel cost by name (Skill, Inst, Calls, Errors, Sess, Caller, Cost, Desc, Last, In, Out) with a detail card; the Cost, In, and Out cells show `-` for a skill without OTel data.
+    - Report: shows box tables verbatim and converts legacy pipe-table reports to box tables; it opens on today's report, built live, and `v` toggles the weekly view, which opens on the current week, also built live, with `Left` and `Right` moving by one week (not past the current week).
+    - The report tab follows the display language: the live report is built in that language, `L` reloads it, and `g` stores the generated report in that language; a stored report of a past day or week keeps its language until generated again.
+    - The dashboard's today follows the clock across midnight: a report view that showed today or this week moves to the new day or week and is built live there, while a past day or week stays.
+6. **Tables and mouse**
+    - Every tab is a set of bordered cards; click a tab to switch, a card to focus it, and a table row to select it (details appear in the side card).
+    - Click a table header to sort by that column; a numeric or time header starts descending and a text header ascending, and clicking again flips the direction, then a third click restores the table's default sort; this holds for every table card, the event feed and the four settings cards included.
+    - Table columns: text columns get their natural width before any `…`, text columns shrink before the numeric ones, and the right-most columns hide last, with the name and agent columns keeping a readable minimum width first.
+    - The wheel scrolls the card under the pointer; a scrollable card shows a scrollbar whose thumb can be dragged, and a click on the track moves one screen; a card whose body is one row high still shows a one-cell thumb and the ` a-b / total ` counter, and shows its first body row instead of the header (sort stays reachable with `s` and `S`).
+    - Drag a boundary between cards to resize them, and a boundary between two header cells to resize a column; a double click on a column boundary or `l` restores the automatic layout.
+    - A column boundary shows a faint mark at rest and the full grip on hover; it can be grabbed on its own cell or one cell to either side, and a plain click without a drag on a header cell next to a boundary sorts that column when the button is released.
+    - A button release lost outside the window ends every drag the way a release does: the first move without a button or the next press commits a moved card boundary, column width, or scrollbar drag (and saves the layout), and a tab switch commits it instead of dropping it.
+    - The bottom bar holds clickable buttons for reindex, window, refresh, top-most, layout reset, language, help, and quit; the report tab adds previous and next date and generate buttons; while `serve` runs another build, a warn-colored `[!] Force restart` chip leads the bottom bar and does what `!` does.
+    - The footer chip `[L] EN` or `[L] KO` shows the current language and is clickable; it is the last left chip to drop, so it is still visible at the minimum size (60x16).
+    - When the tab labels do not fit, the tab bar first removes the gaps between tabs and then switches to numbered compact labels; a card title wider than its card drops its middle parts first and keeps the first part and the sort mark, and the border hint drops before the title does.
+    - The top-most state has its own purple fill on the app-bar `Pinned` badge and the `[t] Pin ON` chip, together with the words; the warn color is reserved for stale and warning states.
+    - In a classic console window the dashboard applies the `D2Coding ligature` font while it runs and restores the original font on exit.
+
+---
+
 ## Dashboard State
 
 1. **Modules**
@@ -346,7 +422,7 @@ sequenceDiagram
     - An unreadable or other-version file is copied to `tui.toml.bak` at start, before the first save overwrites it.
     - A file written by an earlier build still loads: its `[orders]` and `[ratios]` entries for the tools, hooks, skills, models, agents, projects, settings, and report tabs are converted to the grid form (`LEGACY_GROUPS`) and applied only for a tab that has no `[grids]` entry, the overview keeps only the order of its two trend cards and drops its other old keys silently (`LEGACY_OVERVIEW_KEYS`), a legacy value that does not fit is dropped without a notice while an unknown old key counts as a skipped entry, the legacy tables are never written back, and one `.bak` copy of the original file is made whenever it holds `[orders]` or `[ratios]`; a retired card name in `[grids]` (`RETIRED_CARD_KEYS`: `kpi_wait`, `limits_card`, `chart_limits`) is dropped silently; the file version stays `version = 1`, and column widths saved with the earlier column counts of the tool, hook, model, project, and skill tables load onto the same columns.
     - A missing file means the defaults; an unreadable file, an unsupported version, or an invalid entry is skipped with one notice.
-    - Every per-user file lives under `~/.config/claude-monitor/` (see README Data Directory).
+    - Every per-user file lives under `~/.config/claude-monitor/` (see README Data And Privacy).
 
 ---
 
@@ -354,12 +430,12 @@ sequenceDiagram
 
 1. **Engine**
     - SQLite through `rusqlite` with the bundled library, one connection behind a mutex, `journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`.
-    - Readers such as the dashboard open their own read-only connection.
+    - Readers such as the dashboard open their own read-only connection (16 MiB page cache, 32 cached prepared statements).
     - Timestamps are RFC 3339 UTC strings, and every aggregate window is half-open: `ts >= since AND ts < until`.
 2. **Tables**
-    - `api_requests`: one model request; unique `request_key`; source, model, agent, session, four token counters, `cache_creation_5m_tokens`, `cache_creation_1h_tokens`, `duration_ms`, `first_byte_ms`, `first_token_ms`, `status`, `git_branch`, `project` (a folder name only).
-    - `tool_calls`: one tool call; unique `tool_use_id`; tool name, duration, error flag and kind.
-    - `hook_events`: one hook verdict; unique `event_key`; route, guard label, outcome, detail, duration, `saved_ms`.
+    - `api_requests`: one model request; unique `request_key`; source, model, agent, session, four token counters, `cache_creation_5m_tokens`, `cache_creation_1h_tokens`, `duration_ms`, `first_byte_ms`, `first_token_ms`, `status`, `git_branch`, `project` (a folder name only); indexed by `ts`, by session, agent, and `ts`, and by source and `ts`.
+    - `tool_calls`: one tool call; unique `tool_use_id`; tool name, duration, error flag and kind, and `detail` (the Skill name of a `Skill` call, or `<subagent_type>|<model>|<effort>` of an `Agent` call with `-` for an omitted model or effort; an empty `detail` is filled by a later transcript read of the same `tool_use_id`); indexed by `ts` and by tool name and `ts`.
+    - `hook_events`: one hook verdict; unique `event_key`; route, guard label, outcome, detail, duration, `saved_ms`; indexed by `ts`, by session and `ts`, and by outcome and `ts`.
     - `sessions`: one session; first and last timestamp and the project folder name.
     - `index_cursors`: one transcript file; size, modified time, read offset, and resume state.
     - `daily_reports`: one report per key, a date (`YYYY-MM-DD`) or an ISO week (`YYYY-Www`); generation time and the Markdown.
@@ -369,9 +445,15 @@ sequenceDiagram
     - `metric_points`: one OTLP metric point; session, metric name, token type, model, query source, agent, skill, plugin, MCP server and tool names, value, and `temporality` (`delta` or `gauge`); a unique index over all of these columns plus the timestamp and value makes the insert `INSERT OR IGNORE`.
     - `otel_events`: one OTLP event of the six new kinds; unique `event_key`, session, agent, kind, name, status, duration, token counts, count, and a short `detail`.
 3. **Migration**
-    - `Store::open_store` creates every table and index that is missing, then adds the four new `api_requests` columns to an older database inside a `BEGIN IMMEDIATE` transaction, skipping a column that already exists.
+    - `Store::open_store` creates every missing table and every index except the three query indexes, then adds the four new `api_requests` columns to an older database inside a `BEGIN IMMEDIATE` transaction, skipping a column that already exists.
     - When it added a column it also deletes every `index_cursors` row, so the next indexer run re-reads the backfill window and fills the new columns; a second open adds nothing and keeps the cursors.
     - The same step leaves an `index_backfill_pending` marker: the next indexer run of the new binary clears the cursors once more and removes the marker.
+    - `PRAGMA user_version` 4: an older database with OTLP-first or masked-name tool rows, or `Agent` rows with an empty `detail`, gets an `index_reread_agent_detail` marker once; older binaries ignore that table, so they cannot consume it.
+    - While that marker exists, the next indexer run of the new binary re-reads the whole backfill window without trusting the saved cursors (it does not delete them, so a concurrently running older indexer cannot make it skip files), then deletes the marker even when some transcript files are gone; a failed run keeps the marker for the next run, and a transcript root that exists but cannot be listed fails the run instead of reading as empty.
+    - `Agent` rows older than `indexer.backfill_days`, or whose transcript files are gone, keep an empty `detail`.
+    - The three query indexes (`api_requests` source and `ts`, `tool_calls` tool name and `ts`, `hook_events` outcome and `ts`) are built only by `serve` and the `index` command through `Store::build_query_indexes`, never by the dashboard or `report`; `index` builds them before it indexes.
+    - `serve` builds them after its servers start, on the OS thread `cm-query-index` with its own connection, so `/health` readiness and the hooks port never wait for the build; while one index is created, a store write from a hook or the indexer waits up to its 5-second busy timeout.
+    - Each missing index is built with a 60-second busy timeout and logged with its build time; the busy timeout is restored afterwards, a failed restore is logged without hiding the build error, and a build failure is logged and retried at the next start without stopping `serve`.
     - `serve`, `index`, `report`, and the dashboard start (when the file exists) all open the database through `open_store`.
 4. **Batch write**
     - `insert_batch` writes one batch in a single transaction in this order: API requests, tool call starts, tool completions, hook events, OTLP events, sessions.
@@ -412,7 +494,7 @@ sequenceDiagram
 6. **Estimates**
     - Lost time is the denial count times 6900 ms, the measured mean next-request duration after 825 guard denials, and saved time is the sum of `saved_ms` of rewrites; a rewrite carries `saved_ms` only when a second guard call on the original command returns deny or block.
     - Cost is estimated per request from the token counters with a built-in per-model rate table: the longest model-name prefix wins, 5-minute and 1-hour cache writes have their own rates, and one model has a higher rate above a prompt-size threshold; an unknown model counts as zero.
-    - Every rate in the table was confirmed against the official pricing page on 2026-11-19: `opus-4` (Opus 4 and 4.1) is 15 and 75 USD per million tokens, Opus 4.5 to 4.8 have their own 5 and 25 entries, and `sonnet-4` (Sonnet 4 and dated ids) is 3 and 15, all with the standard cache multipliers.
+    - Every rate in the table was confirmed against the official pricing page: `opus-4` (Opus 4 and 4.1) is 15 and 75 USD per million tokens, Opus 4.5 to 4.8 have their own 5 and 25 entries, and `sonnet-4` (Sonnet 4 and dated ids) is 3 and 15, all with the standard cache multipliers.
     - A row stored before the split exists carries only the cache-write total, which is priced as 5-minute writes.
     - A `[pricing.models]` entry of `config.toml` replaces the built-in rate of every model its key prefix matches (the longest key wins, one flat rate); the overrides are read once at config load, so a change needs a restart; a key that is empty after trimming and removing a leading `claude-` is rejected at load.
 7. **Cache breaks**
@@ -460,3 +542,22 @@ sequenceDiagram
     - The gateway rate-limit capture reads only `retry-after` and `anthropic-ratelimit-*` response headers; authorization and API key headers are never read or stored.
 11. **State file write**
     - `status --once` writes a file only when `--state-file` is given, through a temporary file in the same folder and a rename; it writes the error level too, so a widget never trusts a stale value.
+
+---
+
+## Measurements
+
+1. **Scope**
+    - These are measurements from the author's PC, not guarantees; other machines and workloads will differ.
+2. **Transcript backfill**
+    - A 7-day backfill read 453 files and 602 MB in 1.7 s on the release build.
+3. **Hook chain overhead**
+    - `pretool-chain` added about 1.6 ms per Bash call over the guard alone: 3.6 ms against 2.0 ms on a reused connection.
+4. **Denials**
+    - The author's history showed 825 legacy-CLI guard denials; the next model request took a median 4.1 s and a mean 6.9 s, so totals use the mean (6900 ms).
+5. **Network**
+    - The round trip to the API is about 190 ms, which a local proxy cannot reduce.
+6. **Where the gain comes from**
+    - The speed gain comes from avoided denials and avoided hook process spawns, not from network tricks.
+    - The dashboard's saved time is an estimate: rewrites whose original command the guard denies, multiplied by 6900 ms; a guard that allows the original adds no saving.
+    - The gateway exists to measure first byte and first token; its own added latency was not measured.

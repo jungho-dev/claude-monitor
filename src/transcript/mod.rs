@@ -67,15 +67,32 @@ pub fn index_transcripts_with_events(
     if store.consume_index_backfill()? {
         eprintln!("[cm] 색인 커서 초기화: 새 열 백필을 위해 전체 다시 읽음");
     }
+    // 판 갱신 재읽기 표식 (0.1.4 이하는 모르는 테이블): 저장된 커서를 무시하고 구간 전체를 다시 읽은 뒤 지움
+    // (같이 도는 이전 바이너리가 커서를 다시 채워도 건너뛰지 않음, 실행이 중간에 실패하면 표식이 남아 다음 실행이 다시 읽음)
+    let reread: bool = store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM index_reread_agent_detail)",
+            [],
+            |row| row.get(0),
+        )
+    })?;
+    if reread {
+        eprintln!("[cm] 판 갱신 재색인: 구간 전체 다시 읽음");
+    }
     let cutoff_ms =
         Utc::now().timestamp_millis() - i64::from(config.indexer.backfill_days) * DAY_MS;
-    let transcript_files = discover_transcript_files(&root, cutoff_ms);
+    // 루트 읽기 실패는 실행 실패 (재읽기 표식 보존)
+    let transcript_files = discover_transcript_files(&root, cutoff_ms)?;
 
     // 2. 파일별 증분 읽기
     for file in &transcript_files {
         summary.files_scanned += 1;
         let path_text = file.path.to_string_lossy().into_owned();
-        let saved = store.load_index_cursor(&path_text)?;
+        let saved = if reread {
+            None
+        } else {
+            store.load_index_cursor(&path_text)?
+        };
         let (start_offset, trigger_ms) = match &saved {
             Some(cursor)
                 if cursor.file_size == file.size && cursor.modified_ms == file.modified_ms =>
@@ -193,6 +210,11 @@ pub fn index_transcripts_with_events(
             summary.files_changed += 1;
             summary.bytes_read += output.bytes_read;
         }
+    }
+
+    // 5-1. 재읽기 완료 (없어진·읽지 못한 파일이 있어도 한 번으로 끝냄)
+    if reread {
+        store.with_conn(|conn| conn.execute("DELETE FROM index_reread_agent_detail", []))?;
     }
 
     // 6. 이벤트 정렬·상한

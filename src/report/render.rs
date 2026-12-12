@@ -1,6 +1,7 @@
 //! report/render.rs
 //! 집계 결과를 언어별 Markdown 리포트로 변환하고 규칙 기반 제안 생성 (문구는 text.rs).
 
+use super::subagents::SubagentModelRow;
 use super::table::{ColumnAlign, render_box_table};
 use super::text::{ReportText, fill_template, select_report_text};
 use crate::core::config::ReportLanguage;
@@ -32,6 +33,8 @@ pub struct ReportInput {
     pub today: OverviewStats,
     pub previous: OverviewStats,
     pub usage: Vec<ModelUsageRow>,
+    pub subagent_models: Vec<SubagentModelRow>,
+    pub undetailed_agent_calls: u64,
     pub tools: Vec<ToolLatencyRow>,
     pub hooks: Vec<HookStatRow>,
     pub breaks: Vec<CacheBreakRow>,
@@ -301,7 +304,7 @@ pub fn write_summary_lines(text: &mut String, labels: &ReportText, stats: &Overv
 }
 
 // 9. 구간 대비 표 -------------------------------------------------------------
-// 일간(전일)·주간(지난주) 공용, extra_rows 는 표 끝에 덧붙일 행
+// 일간(전일)·주간(지난주) 공용, 열 순서는 항목·이전·현재·증감, extra_rows 도 같은 순서
 pub fn write_comparison_table(
     text: &mut String,
     labels: &ReportText,
@@ -347,8 +350,8 @@ pub fn write_comparison_table(
     for (label, now_count, before_count) in count_rows {
         compare_rows.push(vec![
             label.to_string(),
-            format_count(now_count),
             format_count(before_count),
+            format_count(now_count),
             format_count_delta(now_count, before_count),
         ]);
     }
@@ -356,8 +359,8 @@ pub fn write_comparison_table(
     // 2. 적중률·대기 행
     compare_rows.push(vec![
         labels.compare_cache_hit.to_string(),
-        format!("{:.1}%", current.cache_hit_ratio * 100.0),
         format!("{:.1}%", previous.cache_hit_ratio * 100.0),
+        format!("{:.1}%", current.cache_hit_ratio * 100.0),
         format!(
             "{:+.1}%p",
             (current.cache_hit_ratio - previous.cache_hit_ratio) * 100.0
@@ -385,8 +388,8 @@ pub fn write_comparison_table(
         };
         compare_rows.push(vec![
             label.to_string(),
-            format_duration_ms(labels, now_wait),
             format_duration_ms(labels, before_wait),
+            format_duration_ms(labels, now_wait),
             delta,
         ]);
     }
@@ -690,6 +693,79 @@ pub fn write_compaction_section(
     true
 }
 
+// 12-2. 하위 에이전트 실행별 모델 ---------------------------------------------
+// 모델·에이전트 구간의 비용 줄 뒤에 붙는 안내 줄, 표, 합계 줄 (실행이 없으면 안내 줄과 기록 없음 줄)
+pub fn write_subagent_models(
+    text: &mut String,
+    labels: &ReportText,
+    rows: &[SubagentModelRow],
+    undetailed_agent_calls: u64,
+) {
+    let _ = writeln!(text, "\n{}", labels.subagent_models_title);
+    if rows.is_empty() {
+        let _ = writeln!(text, "{}", labels.empty_records);
+        return;
+    }
+    let launch_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.role.clone(),
+                row.model.clone(),
+                row.default_model.clone().unwrap_or_else(|| "-".to_string()),
+                format_count(row.launches as i64),
+                format_count(row.escalated as i64),
+                row.effort_counts.map_or_else(
+                    || "-".to_string(),
+                    |counts| counts.map(|count| count.to_string()).join("/"),
+                ),
+                format_tokens(row.output_tokens),
+                format!("{:.2}", row.cost_usd),
+                format!("{:.2}", row.cost_usd / row.launches.max(1) as f64),
+            ]
+        })
+        .collect();
+    let launch_table = render_box_table(
+        &labels.subagent_models_headers,
+        &[
+            ColumnAlign::Left,
+            ColumnAlign::Left,
+            ColumnAlign::Left,
+            ColumnAlign::Right,
+            ColumnAlign::Right,
+            ColumnAlign::Right,
+            ColumnAlign::Right,
+            ColumnAlign::Right,
+            ColumnAlign::Right,
+        ],
+        &launch_rows,
+    );
+    let _ = writeln!(text, "\n```text\n{}\n```", launch_table.join("\n"));
+    let total: u64 = rows.iter().map(|row| row.launches).sum();
+    let opus: u64 = rows
+        .iter()
+        .filter(|row| row.model == "opus")
+        .map(|row| row.launches)
+        .sum();
+    let escalated: u64 = rows.iter().map(|row| row.escalated).sum();
+    let mut summary = fill_template(
+        labels.subagent_models_summary,
+        &[
+            &format_count(total as i64),
+            &format_count(opus as i64),
+            &format!("{:.1}", opus as f64 * 100.0 / total.max(1) as f64),
+            &format_count(escalated as i64),
+        ],
+    );
+    if undetailed_agent_calls > 0 {
+        summary.push_str(&fill_template(
+            labels.subagent_models_undetailed,
+            &[&format_count(undetailed_agent_calls as i64)],
+        ));
+    }
+    let _ = writeln!(text, "\n{summary}");
+}
+
 // 13. 자동 제안 구간 ----------------------------------------------------------
 pub fn write_suggestions_section(
     text: &mut String,
@@ -782,6 +858,12 @@ pub fn render_report_markdown(input: &ReportInput, language: ReportLanguage) -> 
             text,
             "\n{}",
             fill_template(labels.usage_total_cost, &[&format!("{cost_total:.2}")])
+        );
+        write_subagent_models(
+            &mut text,
+            labels,
+            &input.subagent_models,
+            input.undetailed_agent_calls,
         );
     }
 

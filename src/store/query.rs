@@ -42,20 +42,22 @@ type HookGroupKey = (String, String, String, String);
 type HookGroupTotals = (u64, Vec<i64>, i64);
 
 // 같은 거부는 기록 색인 쪽 우선, 짝 없는 훅 거부는 유지
+// (+dn.outcome: 판정 인덱스 대신 세션·시각 인덱스로 찾게 함, 구간 안 모든 세션의 거부를 훑지 않음)
 pub(crate) const DENY_SOURCE_SQL: &str = "(outcome <> 'deny' OR source = 'transcript' \
     OR (source = 'hook' AND NOT EXISTS (\
-    SELECT 1 FROM hook_events dn WHERE dn.outcome = 'deny' AND dn.source = 'transcript' \
+    SELECT 1 FROM hook_events dn WHERE +dn.outcome = 'deny' AND dn.source = 'transcript' \
     AND dn.session_id = hook_events.session_id AND hook_events.session_id <> '' \
     AND dn.ts BETWEEN strftime('%Y-%m-%dT%H:%M:%fZ', hook_events.ts, '-2 seconds') \
     AND strftime('%Y-%m-%dT%H:%M:%fZ', hook_events.ts, '+10 seconds'))))";
 
 // 캐시 붕괴 직전 요청 조회 (구간 밖 폴백)
+// (+source: 출처·시각 인덱스로 기록 출처 전체를 거꾸로 훑지 않고 세션·에이전트 인덱스로 찾게 함)
 pub(crate) const CACHE_BREAK_PREVIOUS_SQL: &str = "SELECT ts, model, \
     input_tokens + cache_read_tokens + cache_creation_tokens \
-    FROM api_requests WHERE source = 'transcript' AND session_id = ?1 \
+    FROM api_requests WHERE +source = 'transcript' AND session_id = ?1 \
     AND agent = ?2 AND ts < ?3 ORDER BY ts DESC LIMIT 1";
 
-// 통계 요청 원본 (ts 인덱스 구간)
+// 통계 요청 원본 (출처·시각 인덱스 구간, 인덱스가 아직 없는 DB 는 ts 인덱스)
 pub(crate) const STATS_REQUESTS_SQL: &str = concat!(
     "SELECT model, session_id, agent, input_tokens, output_tokens, cache_read_tokens, \
      cache_creation_tokens, duration_ms, ts, ",
@@ -90,7 +92,7 @@ const PROJECT_REQUESTS_SQL: &str = concat!(
 pub(crate) const STATS_TOOL_CALLS_SQL: &str = "SELECT agent, is_error, ts, tool_name FROM tool_calls \
     WHERE source = 'transcript' AND ts >= ?1 AND ts < ?2";
 
-// 스킬 호출 원본 (ts 인덱스 구간, detail 은 스킬 이름)
+// 스킬 호출 원본 (도구 이름·시각 인덱스 구간, 인덱스가 아직 없는 DB 는 ts 인덱스, detail 은 스킬 이름)
 pub(crate) const SKILL_CALLS_SQL: &str = "SELECT detail, agent, session_id, ts, is_error \
     FROM tool_calls WHERE source = 'transcript' AND tool_name = 'Skill' AND ts >= ?1 AND ts < ?2";
 
@@ -166,6 +168,18 @@ pub struct ModelUsageRow {
     pub cache_creation_tokens: i64,
     pub cache_creation_5m_tokens: i64,
     pub cache_creation_1h_tokens: i64,
+    pub cost_usd_estimate: f64,
+}
+
+// 4-1. 하위 에이전트 실행 행 --------------------------------------------------
+// role 은 에이전트 라벨 `<role>#<id>` 의 `#` 앞, 모델은 저장된 모델 이름
+// agent_labels = 서로 다른 라벨 (실행 1건 = 라벨 1개, 모델 등급으로 묶은 뒤 셈)
+#[derive(Debug, Clone, Default)]
+pub struct SubagentLaunchRow {
+    pub role: String,
+    pub model: String,
+    pub agent_labels: BTreeSet<String>,
+    pub output_tokens: i64,
     pub cost_usd_estimate: f64,
 }
 
@@ -995,6 +1009,84 @@ impl Store {
         })
     }
 
+    // 12-4-1. 하위 에이전트 실행 (기록 색인 출처의 `<role>#<id>` 요청만, 역할·모델별)
+    pub fn query_subagent_launches(
+        &self,
+        since: &str,
+        until: &str,
+    ) -> anyhow::Result<Vec<SubagentLaunchRow>> {
+        self.with_conn(|conn| {
+            // 프롬프트 단계별 묶음을 역할·모델로 합산 (에이전트 라벨은 모아 둠)
+            let mut stmt = conn.prepare_cached(MODEL_USAGE_SQL)?;
+            let mut merged: BTreeMap<(String, String), SubagentLaunchRow> = BTreeMap::new();
+            let mut rows = stmt.query(params![since, until, LONG_PROMPT_TOKENS])?;
+            while let Some(row) = rows.next()? {
+                let agent_full: String = row.get(1)?;
+                let Some((role, _)) = agent_full.split_once('#') else {
+                    continue;
+                };
+                let model: String = row.get(0)?;
+                let output_tokens: i64 = row.get(4)?;
+                let cost = estimate_cost_usd(
+                    &model,
+                    row.get(3)?,
+                    output_tokens,
+                    row.get(5)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                );
+                let entry = merged
+                    .entry((role.to_string(), model.clone()))
+                    .or_insert_with(|| SubagentLaunchRow {
+                        role: role.to_string(),
+                        model,
+                        agent_labels: BTreeSet::new(),
+                        output_tokens: 0,
+                        cost_usd_estimate: 0.0,
+                    });
+                entry.agent_labels.insert(agent_full);
+                entry.output_tokens += output_tokens;
+                entry.cost_usd_estimate += cost;
+            }
+            Ok(merged.into_values().collect())
+        })
+    }
+
+    // 12-4-2. Agent 도구 호출 상세 (`<subagent_type>|<model>|<effort>` 별 건수)
+    pub fn query_agent_call_details(
+        &self,
+        since: &str,
+        until: &str,
+    ) -> anyhow::Result<Vec<(String, u64)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT detail, COUNT(*) FROM tool_calls WHERE tool_name = 'Agent' \
+                 AND detail <> '' AND ts >= ?1 AND ts < ?2 GROUP BY detail",
+            )?;
+            stmt.query_map(params![since, until], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect()
+        })
+    }
+
+    // 12-4-3. 상세 없는 Agent 도구 호출 수 (effort 미귀속)
+    pub fn count_agent_calls_without_detail(
+        &self,
+        since: &str,
+        until: &str,
+    ) -> anyhow::Result<u64> {
+        let counted: i64 = self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE tool_name = 'Agent' \
+                 AND detail = '' AND ts >= ?1 AND ts < ?2",
+                params![since, until],
+                |row| row.get(0),
+            )
+        })?;
+        Ok(counted as u64)
+    }
+
     // 12-5. 게이트웨이 지연
     pub fn query_gateway_timing(
         &self,
@@ -1325,101 +1417,13 @@ impl Store {
         until: &str,
     ) -> anyhow::Result<Vec<ModelStatsRow>> {
         self.with_conn(|conn| {
-            // 1. 요청 누적
             let mut stmt = conn.prepare_cached(STATS_REQUESTS_SQL)?;
             let mut grouped: BTreeMap<String, ModelStatsTotals> = BTreeMap::new();
             let mut rows = stmt.query(params![since, until])?;
             while let Some(row) = rows.next()? {
-                let model: String = row.get(0)?;
-                let session_id: String = row.get(1)?;
-                let agent_full: String = row.get(2)?;
-                let request_ts: String = row.get(8)?;
-                let input_tokens: i64 = row.get(3)?;
-                let output_tokens: i64 = row.get(4)?;
-                let cache_read_tokens: i64 = row.get(5)?;
-                let cache_creation_5m_tokens: i64 = row.get(9)?;
-                let cache_creation_1h_tokens: i64 = row.get(10)?;
-                let cost = estimate_cost_usd(
-                    &model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_creation_5m_tokens,
-                    cache_creation_1h_tokens,
-                );
-                let entry = grouped.entry(model).or_default();
-                let agent_type = agent_full.split('#').next().unwrap_or("");
-                add_share(
-                    &mut entry.agents,
-                    agent_type,
-                    output_tokens,
-                    cost,
-                    false,
-                    &request_ts,
-                );
-                keep_first_ts(&mut entry.first_ts, &request_ts);
-                entry.requests += 1;
-                entry.sessions.insert(session_id);
-                entry.agent_types.insert(agent_type.to_string());
-                entry.input_tokens += input_tokens;
-                entry.output_tokens += output_tokens;
-                entry.cache_read_tokens += cache_read_tokens;
-                entry.cache_creation_tokens += row.get::<_, i64>(6)?;
-                entry.cache_creation_5m_tokens += cache_creation_5m_tokens;
-                entry.cache_creation_1h_tokens += cache_creation_1h_tokens;
-                entry.cost_usd_estimate += cost;
-                if let Some(elapsed) = row.get::<_, Option<i64>>(7)? {
-                    entry.waits.push(elapsed);
-                }
-                if request_ts > entry.last_ts {
-                    entry.last_ts = request_ts;
-                }
+                add_model_request(&mut grouped, row)?;
             }
-
-            // 2. 행 구성
-            let mut stats: Vec<ModelStatsRow> = Vec::new();
-            for (model, mut totals) in grouped {
-                let context_total =
-                    totals.input_tokens + totals.cache_read_tokens + totals.cache_creation_tokens;
-                let mut cache_hit_ratio = 0.0;
-                if context_total > 0 {
-                    cache_hit_ratio = totals.cache_read_tokens as f64 / context_total as f64;
-                }
-                let (wait_p50_ms, wait_p90_ms) = summarize_percentiles(&mut totals.waits);
-                let wait_stats = summarize_durations(&totals.waits);
-                stats.push(ModelStatsRow {
-                    cost_usd_estimate: totals.cost_usd_estimate,
-                    model,
-                    requests: totals.requests,
-                    sessions: totals.sessions.len() as u64,
-                    agent_types: totals.agent_types.len() as u64,
-                    input_tokens: totals.input_tokens,
-                    output_tokens: totals.output_tokens,
-                    cache_read_tokens: totals.cache_read_tokens,
-                    cache_creation_tokens: totals.cache_creation_tokens,
-                    cache_creation_5m_tokens: totals.cache_creation_5m_tokens,
-                    cache_creation_1h_tokens: totals.cache_creation_1h_tokens,
-                    cache_hit_ratio,
-                    wait_p50_ms,
-                    wait_p90_ms,
-                    wait_avg_ms: wait_stats.avg_ms,
-                    wait_max_ms: wait_stats.max_ms,
-                    wait_total_ms: wait_stats.total_ms,
-                    last_ts: totals.last_ts,
-                    first_ts: totals.first_ts,
-                    agents: top_shares(totals.agents, SHARE_LIMIT),
-                });
-            }
-
-            // 3. 비용·요청 순 정렬
-            stats.sort_by(|left, right| {
-                right
-                    .cost_usd_estimate
-                    .total_cmp(&left.cost_usd_estimate)
-                    .then_with(|| right.requests.cmp(&left.requests))
-                    .then_with(|| left.model.cmp(&right.model))
-            });
-            Ok(stats)
+            Ok(build_model_stats(grouped))
         })
     }
 
@@ -1430,149 +1434,33 @@ impl Store {
         until: &str,
     ) -> anyhow::Result<Vec<AgentStatsRow>> {
         self.with_conn(|conn| {
-            // 1. 요청 누적 (메인은 세션 기준)
             let mut stmt = conn.prepare_cached(STATS_REQUESTS_SQL)?;
             let mut grouped: BTreeMap<String, AgentStatsTotals> = BTreeMap::new();
             let mut rows = stmt.query(params![since, until])?;
             while let Some(row) = rows.next()? {
-                let model: String = row.get(0)?;
-                let session_id: String = row.get(1)?;
-                let agent_full: String = row.get(2)?;
-                let request_ts: String = row.get(8)?;
-                let input_tokens: i64 = row.get(3)?;
-                let output_tokens: i64 = row.get(4)?;
-                let cache_read_tokens: i64 = row.get(5)?;
-                let cache_creation_tokens: i64 = row.get(6)?;
-                let cache_creation_5m_tokens: i64 = row.get(9)?;
-                let cache_creation_1h_tokens: i64 = row.get(10)?;
-                let agent = agent_full.split('#').next().unwrap_or("").to_string();
-                let run_key = if agent == "main" {
-                    session_id.clone()
-                } else {
-                    agent_full
-                };
-                let cost = estimate_cost_usd(
-                    &model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_creation_5m_tokens,
-                    cache_creation_1h_tokens,
-                );
-                let entry = grouped.entry(agent).or_default();
-                let run = entry.runs.entry(run_key.clone()).or_default();
-                run.requests += 1;
-                run.output_tokens += output_tokens;
-                run.cost_usd_estimate += cost;
-                keep_first_ts(&mut run.first_ts, &request_ts);
-                if request_ts >= run.last_ts {
-                    run.last_ts = request_ts.clone();
-                    run.model = model.clone();
-                }
-                add_share(
-                    &mut entry.models,
-                    &model,
-                    output_tokens,
-                    cost,
-                    false,
-                    &request_ts,
-                );
-                keep_first_ts(&mut entry.first_ts, &request_ts);
-                entry.run_keys.insert(run_key);
-                entry.sessions.insert(session_id);
-                entry.requests += 1;
-                entry.input_tokens += input_tokens;
-                entry.output_tokens += output_tokens;
-                entry.cache_read_tokens += cache_read_tokens;
-                entry.cache_creation_tokens += cache_creation_tokens;
-                entry.cache_creation_5m_tokens += cache_creation_5m_tokens;
-                entry.cache_creation_1h_tokens += cache_creation_1h_tokens;
-                entry.cost_usd_estimate += cost;
-                if let Some(elapsed) = row.get::<_, Option<i64>>(7)? {
-                    entry.waits.push(elapsed);
-                }
-                *entry.model_requests.entry(model).or_default() += 1;
-                if request_ts > entry.last_ts {
-                    entry.last_ts = request_ts;
-                }
+                add_agent_request(&mut grouped, row)?;
             }
+            build_agent_stats(conn, since, until, grouped)
+        })
+    }
 
-            // 2. 도구 호출 누적
-            let mut tool_stmt = conn.prepare_cached(STATS_TOOL_CALLS_SQL)?;
-            let mut rows = tool_stmt.query(params![since, until])?;
+    // 12-11-1. 모델·에이전트 통계 한 번에 (같은 요청 원본을 한 번만 읽음, TUI 수집용)
+    pub fn query_usage_stats(
+        &self,
+        since: &str,
+        until: &str,
+    ) -> anyhow::Result<(Vec<ModelStatsRow>, Vec<AgentStatsRow>)> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(STATS_REQUESTS_SQL)?;
+            let mut models: BTreeMap<String, ModelStatsTotals> = BTreeMap::new();
+            let mut agents: BTreeMap<String, AgentStatsTotals> = BTreeMap::new();
+            let mut rows = stmt.query(params![since, until])?;
             while let Some(row) = rows.next()? {
-                let agent_full: String = row.get(0)?;
-                let is_error: bool = row.get(1)?;
-                let call_ts: String = row.get(2)?;
-                let tool_name: String = row.get(3)?;
-                let agent = agent_full.split('#').next().unwrap_or("").to_string();
-                let entry = grouped.entry(agent).or_default();
-                add_share(&mut entry.tools, &tool_name, 0, 0.0, is_error, &call_ts);
-                keep_first_ts(&mut entry.first_ts, &call_ts);
-                entry.tool_calls += 1;
-                if is_error {
-                    entry.tool_errors += 1;
-                }
-                if call_ts > entry.last_ts {
-                    entry.last_ts = call_ts;
-                }
+                add_model_request(&mut models, row)?;
+                add_agent_request(&mut agents, row)?;
             }
-
-            // 3. 행 구성
-            let mut stats: Vec<AgentStatsRow> = Vec::new();
-            for (agent, mut totals) in grouped {
-                let context_total =
-                    totals.input_tokens + totals.cache_read_tokens + totals.cache_creation_tokens;
-                let mut cache_hit_ratio = 0.0;
-                if context_total > 0 {
-                    cache_hit_ratio = totals.cache_read_tokens as f64 / context_total as f64;
-                }
-                let (wait_p50_ms, wait_p90_ms) = summarize_percentiles(&mut totals.waits);
-                let wait_stats = summarize_durations(&totals.waits);
-                let top_model = totals
-                    .model_requests
-                    .iter()
-                    .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
-                    .map(|(name, _)| name.clone())
-                    .unwrap_or_default();
-                stats.push(AgentStatsRow {
-                    agent,
-                    runs: totals.run_keys.len() as u64,
-                    requests: totals.requests,
-                    sessions: totals.sessions.len() as u64,
-                    input_tokens: totals.input_tokens,
-                    output_tokens: totals.output_tokens,
-                    cache_read_tokens: totals.cache_read_tokens,
-                    cache_creation_tokens: totals.cache_creation_tokens,
-                    cache_creation_5m_tokens: totals.cache_creation_5m_tokens,
-                    cache_creation_1h_tokens: totals.cache_creation_1h_tokens,
-                    cache_hit_ratio,
-                    wait_p50_ms,
-                    wait_p90_ms,
-                    wait_avg_ms: wait_stats.avg_ms,
-                    wait_max_ms: wait_stats.max_ms,
-                    wait_total_ms: wait_stats.total_ms,
-                    cost_usd_estimate: totals.cost_usd_estimate,
-                    tool_calls: totals.tool_calls,
-                    tool_errors: totals.tool_errors,
-                    top_model,
-                    last_ts: totals.last_ts,
-                    first_ts: totals.first_ts,
-                    models: top_shares(totals.models, SHARE_LIMIT),
-                    top_tools: top_shares(totals.tools, SHARE_LIMIT),
-                    recent_runs: recent_runs(totals.runs),
-                });
-            }
-
-            // 4. 비용·요청 순 정렬
-            stats.sort_by(|left, right| {
-                right
-                    .cost_usd_estimate
-                    .total_cmp(&left.cost_usd_estimate)
-                    .then_with(|| right.requests.cmp(&left.requests))
-                    .then_with(|| left.agent.cmp(&right.agent))
-            });
-            Ok(stats)
+            let agent_stats = build_agent_stats(conn, since, until, agents)?;
+            Ok((build_model_stats(models), agent_stats))
         })
     }
 }
@@ -1775,6 +1663,259 @@ fn recent_runs(runs: BTreeMap<String, AgentRunSummary>) -> Vec<AgentRunSummary> 
     });
     ordered.truncate(RECENT_LIMIT);
     ordered
+}
+
+// 12-15. 모델 통계에 요청 한 건 누적 (STATS_REQUESTS_SQL 행)
+fn add_model_request(
+    grouped: &mut BTreeMap<String, ModelStatsTotals>,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<()> {
+    let model: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let agent_full: String = row.get(2)?;
+    let request_ts: String = row.get(8)?;
+    let input_tokens: i64 = row.get(3)?;
+    let output_tokens: i64 = row.get(4)?;
+    let cache_read_tokens: i64 = row.get(5)?;
+    let cache_creation_5m_tokens: i64 = row.get(9)?;
+    let cache_creation_1h_tokens: i64 = row.get(10)?;
+    let cost = estimate_cost_usd(
+        &model,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_5m_tokens,
+        cache_creation_1h_tokens,
+    );
+    let entry = grouped.entry(model).or_default();
+    let agent_type = agent_full.split('#').next().unwrap_or("");
+    add_share(
+        &mut entry.agents,
+        agent_type,
+        output_tokens,
+        cost,
+        false,
+        &request_ts,
+    );
+    keep_first_ts(&mut entry.first_ts, &request_ts);
+    entry.requests += 1;
+    entry.sessions.insert(session_id);
+    entry.agent_types.insert(agent_type.to_string());
+    entry.input_tokens += input_tokens;
+    entry.output_tokens += output_tokens;
+    entry.cache_read_tokens += cache_read_tokens;
+    entry.cache_creation_tokens += row.get::<_, i64>(6)?;
+    entry.cache_creation_5m_tokens += cache_creation_5m_tokens;
+    entry.cache_creation_1h_tokens += cache_creation_1h_tokens;
+    entry.cost_usd_estimate += cost;
+    if let Some(elapsed) = row.get::<_, Option<i64>>(7)? {
+        entry.waits.push(elapsed);
+    }
+    if request_ts > entry.last_ts {
+        entry.last_ts = request_ts;
+    }
+    Ok(())
+}
+
+// 12-16. 모델 통계 행 구성과 비용·요청 순 정렬
+fn build_model_stats(grouped: BTreeMap<String, ModelStatsTotals>) -> Vec<ModelStatsRow> {
+    // 1. 행 구성
+    let mut stats: Vec<ModelStatsRow> = Vec::new();
+    for (model, mut totals) in grouped {
+        let context_total =
+            totals.input_tokens + totals.cache_read_tokens + totals.cache_creation_tokens;
+        let mut cache_hit_ratio = 0.0;
+        if context_total > 0 {
+            cache_hit_ratio = totals.cache_read_tokens as f64 / context_total as f64;
+        }
+        let (wait_p50_ms, wait_p90_ms) = summarize_percentiles(&mut totals.waits);
+        let wait_stats = summarize_durations(&totals.waits);
+        stats.push(ModelStatsRow {
+            cost_usd_estimate: totals.cost_usd_estimate,
+            model,
+            requests: totals.requests,
+            sessions: totals.sessions.len() as u64,
+            agent_types: totals.agent_types.len() as u64,
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
+            cache_read_tokens: totals.cache_read_tokens,
+            cache_creation_tokens: totals.cache_creation_tokens,
+            cache_creation_5m_tokens: totals.cache_creation_5m_tokens,
+            cache_creation_1h_tokens: totals.cache_creation_1h_tokens,
+            cache_hit_ratio,
+            wait_p50_ms,
+            wait_p90_ms,
+            wait_avg_ms: wait_stats.avg_ms,
+            wait_max_ms: wait_stats.max_ms,
+            wait_total_ms: wait_stats.total_ms,
+            last_ts: totals.last_ts,
+            first_ts: totals.first_ts,
+            agents: top_shares(totals.agents, SHARE_LIMIT),
+        });
+    }
+
+    // 2. 비용·요청 순 정렬
+    stats.sort_by(|left, right| {
+        right
+            .cost_usd_estimate
+            .total_cmp(&left.cost_usd_estimate)
+            .then_with(|| right.requests.cmp(&left.requests))
+            .then_with(|| left.model.cmp(&right.model))
+    });
+    stats
+}
+
+// 12-17. 에이전트 통계에 요청 한 건 누적 (STATS_REQUESTS_SQL 행, 메인 실행은 세션 기준)
+fn add_agent_request(
+    grouped: &mut BTreeMap<String, AgentStatsTotals>,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<()> {
+    let model: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let agent_full: String = row.get(2)?;
+    let request_ts: String = row.get(8)?;
+    let input_tokens: i64 = row.get(3)?;
+    let output_tokens: i64 = row.get(4)?;
+    let cache_read_tokens: i64 = row.get(5)?;
+    let cache_creation_tokens: i64 = row.get(6)?;
+    let cache_creation_5m_tokens: i64 = row.get(9)?;
+    let cache_creation_1h_tokens: i64 = row.get(10)?;
+    let agent = agent_full.split('#').next().unwrap_or("").to_string();
+    let run_key = if agent == "main" {
+        session_id.clone()
+    } else {
+        agent_full
+    };
+    let cost = estimate_cost_usd(
+        &model,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_5m_tokens,
+        cache_creation_1h_tokens,
+    );
+    let entry = grouped.entry(agent).or_default();
+    let run = entry.runs.entry(run_key.clone()).or_default();
+    run.requests += 1;
+    run.output_tokens += output_tokens;
+    run.cost_usd_estimate += cost;
+    keep_first_ts(&mut run.first_ts, &request_ts);
+    if request_ts >= run.last_ts {
+        run.last_ts = request_ts.clone();
+        run.model = model.clone();
+    }
+    add_share(
+        &mut entry.models,
+        &model,
+        output_tokens,
+        cost,
+        false,
+        &request_ts,
+    );
+    keep_first_ts(&mut entry.first_ts, &request_ts);
+    entry.run_keys.insert(run_key);
+    entry.sessions.insert(session_id);
+    entry.requests += 1;
+    entry.input_tokens += input_tokens;
+    entry.output_tokens += output_tokens;
+    entry.cache_read_tokens += cache_read_tokens;
+    entry.cache_creation_tokens += cache_creation_tokens;
+    entry.cache_creation_5m_tokens += cache_creation_5m_tokens;
+    entry.cache_creation_1h_tokens += cache_creation_1h_tokens;
+    entry.cost_usd_estimate += cost;
+    if let Some(elapsed) = row.get::<_, Option<i64>>(7)? {
+        entry.waits.push(elapsed);
+    }
+    *entry.model_requests.entry(model).or_default() += 1;
+    if request_ts > entry.last_ts {
+        entry.last_ts = request_ts;
+    }
+    Ok(())
+}
+
+// 12-18. 에이전트 통계 마무리: 도구 호출 누적, 행 구성, 비용·요청 순 정렬
+fn build_agent_stats(
+    conn: &rusqlite::Connection,
+    since: &str,
+    until: &str,
+    mut grouped: BTreeMap<String, AgentStatsTotals>,
+) -> rusqlite::Result<Vec<AgentStatsRow>> {
+    // 1. 도구 호출 누적
+    let mut tool_stmt = conn.prepare_cached(STATS_TOOL_CALLS_SQL)?;
+    let mut rows = tool_stmt.query(params![since, until])?;
+    while let Some(row) = rows.next()? {
+        let agent_full: String = row.get(0)?;
+        let is_error: bool = row.get(1)?;
+        let call_ts: String = row.get(2)?;
+        let tool_name: String = row.get(3)?;
+        let agent = agent_full.split('#').next().unwrap_or("").to_string();
+        let entry = grouped.entry(agent).or_default();
+        add_share(&mut entry.tools, &tool_name, 0, 0.0, is_error, &call_ts);
+        keep_first_ts(&mut entry.first_ts, &call_ts);
+        entry.tool_calls += 1;
+        if is_error {
+            entry.tool_errors += 1;
+        }
+        if call_ts > entry.last_ts {
+            entry.last_ts = call_ts;
+        }
+    }
+
+    // 2. 행 구성
+    let mut stats: Vec<AgentStatsRow> = Vec::new();
+    for (agent, mut totals) in grouped {
+        let context_total =
+            totals.input_tokens + totals.cache_read_tokens + totals.cache_creation_tokens;
+        let mut cache_hit_ratio = 0.0;
+        if context_total > 0 {
+            cache_hit_ratio = totals.cache_read_tokens as f64 / context_total as f64;
+        }
+        let (wait_p50_ms, wait_p90_ms) = summarize_percentiles(&mut totals.waits);
+        let wait_stats = summarize_durations(&totals.waits);
+        let top_model = totals
+            .model_requests
+            .iter()
+            .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default();
+        stats.push(AgentStatsRow {
+            agent,
+            runs: totals.run_keys.len() as u64,
+            requests: totals.requests,
+            sessions: totals.sessions.len() as u64,
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
+            cache_read_tokens: totals.cache_read_tokens,
+            cache_creation_tokens: totals.cache_creation_tokens,
+            cache_creation_5m_tokens: totals.cache_creation_5m_tokens,
+            cache_creation_1h_tokens: totals.cache_creation_1h_tokens,
+            cache_hit_ratio,
+            wait_p50_ms,
+            wait_p90_ms,
+            wait_avg_ms: wait_stats.avg_ms,
+            wait_max_ms: wait_stats.max_ms,
+            wait_total_ms: wait_stats.total_ms,
+            cost_usd_estimate: totals.cost_usd_estimate,
+            tool_calls: totals.tool_calls,
+            tool_errors: totals.tool_errors,
+            top_model,
+            last_ts: totals.last_ts,
+            first_ts: totals.first_ts,
+            models: top_shares(totals.models, SHARE_LIMIT),
+            top_tools: top_shares(totals.tools, SHARE_LIMIT),
+            recent_runs: recent_runs(totals.runs),
+        });
+    }
+
+    // 3. 비용·요청 순 정렬
+    stats.sort_by(|left, right| {
+        right
+            .cost_usd_estimate
+            .total_cmp(&left.cost_usd_estimate)
+            .then_with(|| right.requests.cmp(&left.requests))
+            .then_with(|| left.agent.cmp(&right.agent))
+    });
+    Ok(stats)
 }
 
 // 13. 출처·판정 문자열 복원 ---------------------------------------------------
@@ -2414,10 +2555,31 @@ mod tests {
         remove_temp_dir(&dir);
     }
 
+    // 모델·에이전트 한 번 읽기는 따로 읽은 결과와 같음
+    #[test]
+    fn usage_stats_match_separate_model_and_agent_queries() {
+        let (store, dir) = seed_stats_store("usage-stats");
+        let (models, agents) = store
+            .query_usage_stats(STATS_SINCE, STATS_UNTIL)
+            .expect("통합 통계");
+        let separate_models = store
+            .query_model_stats(STATS_SINCE, STATS_UNTIL)
+            .expect("모델 통계");
+        let separate_agents = store
+            .query_agent_stats(STATS_SINCE, STATS_UNTIL)
+            .expect("에이전트 통계");
+        assert!(!models.is_empty() && !agents.is_empty());
+        assert_eq!(format!("{models:?}"), format!("{separate_models:?}"));
+        assert_eq!(format!("{agents:?}"), format!("{separate_agents:?}"));
+        drop(store);
+        remove_temp_dir(&dir);
+    }
+
     #[test]
     fn stats_queries_seek_timestamp_indexes() {
         let (store, dir) = seed_stats_store("stats-plan");
-        let plans: Vec<String> = [STATS_REQUESTS_SQL, STATS_TOOL_CALLS_SQL]
+        store.build_query_indexes().expect("조회 인덱스");
+        let plans: Vec<String> = [STATS_REQUESTS_SQL, STATS_TOOL_CALLS_SQL, SKILL_CALLS_SQL]
             .iter()
             .map(|sql| {
                 store
@@ -2431,8 +2593,18 @@ mod tests {
                     .expect("계획 조회")
             })
             .collect();
-        assert!(plans[0].contains("idx_api_requests_ts"), "{}", plans[0]);
+        // 기록 출처만 읽는 요청·스킬 조회는 출처·도구 이름 등식과 시각 범위를 함께 찾음
+        assert!(
+            plans[0].contains("idx_api_requests_source_ts (source=? AND ts>? AND ts<?)"),
+            "{}",
+            plans[0]
+        );
         assert!(plans[1].contains("idx_tool_calls_ts"), "{}", plans[1]);
+        assert!(
+            plans[2].contains("idx_tool_calls_name_ts (tool_name=? AND ts>? AND ts<?)"),
+            "{}",
+            plans[2]
+        );
         drop(store);
         remove_temp_dir(&dir);
     }

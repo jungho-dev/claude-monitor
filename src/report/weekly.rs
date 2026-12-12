@@ -124,6 +124,8 @@ pub fn collect_weekly_input(store: &Store, week_start: NaiveDate) -> anyhow::Res
         today: store.query_overview(&start, &end)?,
         previous: store.query_overview(&previous_start, &start)?,
         usage: Vec::new(),
+        subagent_models: Vec::new(),
+        undetailed_agent_calls: 0,
         tools: store.query_tool_latency(&start, &end, TOOL_LATENCY_LIMIT)?,
         hooks: store.query_hook_stats(&start, &end)?,
         breaks: store.query_cache_breaks(&start, &end, CACHE_BREAK_LIMIT)?,
@@ -134,14 +136,17 @@ pub fn collect_weekly_input(store: &Store, week_start: NaiveDate) -> anyhow::Res
             .subagent_runs(&start, &end, SUBAGENT_RUN_LIMIT)
             .unwrap_or_default(),
     };
+    // 4. 모델·에이전트 비용 (구간마다 요청 행을 한 번만 읽음)
+    let (models, agents) = store.query_usage_stats(&start, &end)?;
+    let (models_previous, agents_previous) = store.query_usage_stats(&previous_start, &start)?;
     Ok(WeeklyInput {
         week_start: monday,
         base,
         days,
-        models: store.query_model_stats(&start, &end)?,
-        models_previous: store.query_model_stats(&previous_start, &start)?,
-        agents: store.query_agent_stats(&start, &end)?,
-        agents_previous: store.query_agent_stats(&previous_start, &start)?,
+        models,
+        models_previous,
+        agents,
+        agents_previous,
     })
 }
 
@@ -168,8 +173,8 @@ fn write_cost_table(text: &mut String, labels: &ReportText, headers: &[&str; 9],
                 format_tokens(row.output_tokens),
                 format_tokens(row.cache_read_tokens),
                 format_tokens(row.cache_creation_tokens),
-                format!("{:.2}", row.cost_usd),
                 format!("{:.2}", row.previous_cost_usd),
+                format!("{:.2}", row.cost_usd),
                 format!("{:+.2}", row.cost_usd - row.previous_cost_usd),
             ]
         })
@@ -230,8 +235,8 @@ pub fn render_weekly_markdown(input: &WeeklyInput, language: ReportLanguage) -> 
     } else {
         let cost_row = vec![
             labels.compare_cost.to_string(),
-            format!("{this_cost:.2}"),
             format!("{previous_cost:.2}"),
+            format!("{this_cost:.2}"),
             format!("{:+.2}", this_cost - previous_cost),
         ];
         write_comparison_table(
