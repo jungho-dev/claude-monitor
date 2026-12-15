@@ -47,7 +47,7 @@ const CACHE_CARD_MIN_BODY: u16 = 22;
 const CACHE_CARD_MIN_ROWS: u16 = 3;
 // 모델 표 기본 높이 상한 (큰 화면에서 상세 전체와 캐시 붕괴 두 행이 보이도록)
 const MODEL_TABLE_MAX_HEIGHT: u16 = 10;
-// 캡시 적중 비율 색 기준 (0~1)
+// 캐시 적중 비율 색 기준 (0~1)
 const CACHE_HIT_GOOD: f64 = 0.8;
 const CACHE_HIT_FAIR: f64 = 0.5;
 // 남은 시간이 이 초 미만이면 경고색
