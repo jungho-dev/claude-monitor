@@ -97,6 +97,23 @@ CREATE TABLE IF NOT EXISTS daily_reports (
 );
 ";
 
+// 스킬 로드 표 (Skill 도구 호출 밖의 로드), 표를 처음 만든 DB 만 재읽기 표식을 심음
+const SKILL_LOADS_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS skill_loads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    load_key TEXT NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT '',
+    skill TEXT NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_loads_ts ON skill_loads(ts);
+CREATE TABLE IF NOT EXISTS index_reread_skill_loads (
+    marker INTEGER PRIMARY KEY CHECK (marker = 1)
+);
+";
+
 // 기존 DB 에 덧붙이는 api_requests 열 (이름, 정의)
 const API_REQUEST_ADDED_COLUMNS: [(&str, &str); 4] = [
     ("cache_creation_5m_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -164,6 +181,24 @@ impl Store {
 
         // 기존 DB 열 추가 (있으면 건너뜀, 새로 붙으면 커서를 비워 백필 구간 재읽기)
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 스킬 로드 표가 없던 색인된 DB 는 새 색인기가 한 번 다시 읽음 (표 생성과 표식은 한 트랜잭션, 커서 비우기 전 판정)
+        let missing_loads: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_loads')",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute_batch(SKILL_LOADS_SCHEMA_SQL)
+            .context("스킬 로드 스키마 생성 실패")?;
+        if missing_loads {
+            tx.execute(
+                "INSERT OR IGNORE INTO index_reread_skill_loads (marker) SELECT 1 \
+                 WHERE EXISTS (SELECT 1 FROM index_cursors) \
+                 OR EXISTS (SELECT 1 FROM index_backfill_pending)",
+                [],
+            )?;
+        }
+
         let mut added = false;
         let tables: [(&str, &[(&str, &str)]); 2] = [
             ("api_requests", &API_REQUEST_ADDED_COLUMNS),
@@ -404,8 +439,30 @@ impl Store {
             }
         }
 
-        // 3. 도구 호출 완료 (시작 ts 와의 차이)
+        // 2-1. 스킬 로드 (재개·분기 세션이 복사한 줄은 같은 키로 한 번만)
         {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO skill_loads (load_key, ts, session_id, agent, skill, kind) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(load_key) DO NOTHING",
+            )?;
+            for row in &batch.skill_loads {
+                counts.skill_loads += stmt.execute(params![
+                    row.load_key,
+                    row.ts,
+                    row.session_id,
+                    row.agent,
+                    row.skill,
+                    row.kind.as_str(),
+                ])? as u64;
+            }
+        }
+
+        // 3. 도구 호출 완료 (시작 ts 와의 차이), 실패한 SKILL.md 읽기는 로드에서 뺌
+        {
+            let mut failed_read_stmt = tx.prepare_cached(
+                "DELETE FROM skill_loads WHERE load_key > 'read:' || ?1 || ':' \
+                 AND load_key < 'read:' || ?1 || ';'",
+            )?;
             let mut stmt = tx.prepare_cached(
                 "UPDATE tool_calls SET \
                  duration_ms = MAX(0, CAST(ROUND((julianday(?2) - julianday(ts)) * 86400000) AS INTEGER)), \
@@ -419,6 +476,9 @@ impl Store {
                     row.is_error,
                     row.error_kind
                 ])? as u64;
+                if row.is_error {
+                    failed_read_stmt.execute(params![row.tool_use_id])?;
+                }
             }
         }
 

@@ -321,6 +321,60 @@ fn schema_upgrade_rescans_indexed_files_to_fill_new_columns() {
     drop(upgraded);
 }
 
+// 3-1. 강제 압축 기록 ---------------------------------------------------------
+#[test]
+fn forced_compact_usage_counts_without_cache_read_only_in_subagents() {
+    // 1. 메인·서브에이전트에 같은 네 줄
+    // - 합 200,500 / 1,000,500 / 200,501 / 1,000,499
+    let workspace = prepare_fixture_workspace("forced-compact");
+    let folder = workspace.projects_dir.join("compact-folder");
+    let agents = folder.join("sess-compact").join("subagents");
+    fs::create_dir_all(&agents).expect("하위 폴더");
+    let render_lines = |prefix: &str| -> String {
+        [199_400, 999_400, 199_401, 999_399]
+            .iter()
+            .enumerate()
+            .map(|(index, cache_read)| {
+                format!(
+                    "{{\"type\":\"assistant\",\"timestamp\":\"2026-11-10T16:00:0{index}.000Z\",\"sessionId\":\"sess-compact\",\"message\":{{\"id\":\"{prefix}{index}\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":300,\"cache_read_input_tokens\":{cache_read},\"cache_creation_input_tokens\":700}}}}}}\n"
+                )
+            })
+            .collect()
+    };
+    fs::write(folder.join("sess-compact.jsonl"), render_lines("msg_CM")).expect("메인 기록");
+    fs::write(
+        agents.join("agent-abcdef0123.jsonl"),
+        render_lines("msg_CS"),
+    )
+    .expect("하위 기록");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("색인");
+
+    // 2. 서브에이전트 두 줄만 캐시 읽기 0
+    let usage_rows: Vec<(String, i64, i64)> = workspace
+        .store
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_key, cache_read_tokens, input_tokens + output_tokens + cache_creation_tokens \
+                 FROM api_requests WHERE session_id = 'sess-compact' ORDER BY request_key",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .expect("사용량 조회");
+    let expected = [
+        ("msg_CM0", 199_400),
+        ("msg_CM1", 999_400),
+        ("msg_CM2", 199_401),
+        ("msg_CM3", 999_399),
+        ("msg_CS0", 0),
+        ("msg_CS1", 0),
+        ("msg_CS2", 199_401),
+        ("msg_CS3", 999_399),
+    ]
+    .map(|(key, cache_read)| (key.to_string(), cache_read, 1_100));
+    assert_eq!(usage_rows, expected);
+}
+
 // 3-1. 대기 표식이 남으면 다음 실행이 커서를 한 번 더 비움 --------------------
 #[test]
 fn pending_backfill_marker_makes_next_run_reread_once() {
@@ -681,6 +735,226 @@ fn unreadable_transcript_root_is_an_error_not_an_empty_list() {
     );
     let found = discover_transcript_files(&workspace.projects_dir, 0).expect("읽기 성공");
     assert!(!found.is_empty());
+}
+
+// 8-5. 스킬 로드 --------------------------------------------------------------
+// 슬래시 시작(명령 줄 + 본문 줄), 내장 명령, Skill 도구 호출과 그 본문 줄, 사람이 쓴 같은 문구
+const SLASH_COMMAND_LINE: &str = concat!(
+    r#"{"type":"user","uuid":"u-cmd","timestamp":"2026-11-10T14:00:00.000Z","sessionId":"sess-skill","message":{"role":"user","content":"<command-message>core-memory</command-message>\n<command-name>/core-memory</command-name>\n<command-args>x</command-args>"}}"#,
+    "\n"
+);
+const SKILL_MAIN_TRANSCRIPT: &str = concat!(
+    r#"{"type":"user","uuid":"u-body","isMeta":true,"timestamp":"2026-11-10T14:00:00.100Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"text","text":"Skill directory: C:\\Users\\dev\\.claude\\skills\\core-memory\n\n# Memory"}]}}"#,
+    "\n",
+    r#"{"type":"user","uuid":"u-body2","isMeta":true,"timestamp":"2026-11-10T14:01:00.000Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /home/dev/.claude/plugins/cache/market/tools/1.2.0/skills/review\n\n# Review"}]}}"#,
+    "\n",
+    r#"{"type":"user","uuid":"u-mcp","timestamp":"2026-11-10T14:02:00.000Z","sessionId":"sess-skill","message":{"role":"user","content":"<command-name>/mcp</command-name>\n<command-message>mcp</command-message>"}}"#,
+    "\n",
+    r#"{"type":"assistant","uuid":"u-tool","timestamp":"2026-11-10T14:03:00.000Z","sessionId":"sess-skill","message":{"content":[{"type":"tool_use","id":"toolu_SK","name":"Skill","input":{"skill":"core-memory"}}]}}"#,
+    "\n",
+    r#"{"type":"user","uuid":"u-toolbody","isMeta":true,"sourceToolUseID":"toolu_SK","timestamp":"2026-11-10T14:03:01.000Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"text","text":"Skill directory: C:\\Users\\dev\\.claude\\skills\\core-memory\n\n# Memory"}]}}"#,
+    "\n",
+    r#"{"type":"user","uuid":"u-human","timestamp":"2026-11-10T14:04:00.000Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"text","text":"Skill directory: C:\\x\\skills\\typed\n\nhello"}]}}"#,
+    "\n"
+);
+
+// 읽기 형태별 호출 (paths·items·Read 는 셈, 중간부터 읽기·줄 범위·검색·편집·Bash·다른 파일은 제외, 실패한 읽기는 뺌)
+const SKILL_READ_TRANSCRIPT: &str = concat!(
+    r#"{"type":"assistant","timestamp":"2026-11-10T15:00:00.000Z","sessionId":"sess-skill","message":{"content":["#,
+    r#"{"type":"tool_use","id":"toolu_R1","name":"mcp__rust-fs-mcp__file-read","input":{"paths":["C:\\Users\\dev\\.claude\\skills\\alpha\\SKILL.md","C:/Users/dev/.claude/skills/beta/SKILL.md","C:/Users/dev/.claude/skills/beta/skill.md","C:/Users/dev/.claude/skills/beta/instruction/main.md"]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R2","name":"mcp__rust-fs-mcp__file-read","input":{"items":[{"path":"D:/repo/.claude/skills/gamma/SKILL.md","offset":0},{"path":"D:/repo/.claude/skills/delta/SKILL.md","offset":5800}]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R3","name":"Read","input":{"file_path":"/home/dev/.claude/skills/alpha/SKILL.md"}},"#,
+    r#"{"type":"tool_use","id":"toolu_R4","name":"Read","input":{"file_path":"/home/dev/.claude/skills/alpha/SKILL.md","offset":40}},"#,
+    r#"{"type":"tool_use","id":"toolu_R5","name":"mcp__rust-fs-mcp__file-read-line-range","input":{"items":[{"path":"C:/Users/dev/.claude/skills/alpha/SKILL.md"}]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R6","name":"mcp__rust-fs-mcp__fs-search","input":{"items":[{"path":"C:/Users/dev/.claude/skills/alpha/SKILL.md","pattern":"x"}]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R7","name":"Edit","input":{"file_path":"C:/Users/dev/.claude/skills/alpha/SKILL.md"}},"#,
+    r#"{"type":"tool_use","id":"toolu_R8","name":"Bash","input":{"command":"cat C:/Users/dev/.claude/skills/alpha/SKILL.md"}},"#,
+    r#"{"type":"tool_use","id":"toolu_R9","name":"mcp__rust-fs-mcp__file-read","input":{"paths":["C:/Users/dev/.claude/skills/epsilon/SKILL.md"]}}"#,
+    r#"]}}"#,
+    "\n"
+);
+const FAILED_READ_LINE: &str = concat!(
+    r#"{"type":"user","uuid":"u-fail","timestamp":"2026-11-10T15:00:01.000Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_R9","is_error":true,"content":"denied"}]}}"#,
+    "\n"
+);
+
+// 서브에이전트 자동 로드 (머리 + 본문 두 블록)
+const PRELOAD_LINE: &str = concat!(
+    r#"{"type":"user","uuid":"u-pre","isMeta":true,"isSidechain":true,"agentId":"abcdef0123","timestamp":"2026-11-10T14:10:00.000Z","sessionId":"sess-skill","message":{"role":"user","content":[{"type":"text","text":"<command-message>core-agent</command-message>\n<command-name>core-agent</command-name>\n<skill-format>true</skill-format>"},{"type":"text","text":"Skill directory: C:\\Users\\dev\\.claude\\skills\\core-agent\n\n# Agent"}]}}"#,
+    "\n"
+);
+
+// 저장된 스킬 로드 (키, 스킬, 에이전트)
+fn load_skill_rows(store: &crate::store::Store) -> Vec<(String, String, String)> {
+    store
+        .with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT load_key, skill, agent FROM skill_loads ORDER BY load_key")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        })
+        .expect("스킬 로드 조회")
+}
+
+#[test]
+fn slash_start_counts_once_when_a_read_stops_between_command_and_body() {
+    // 1. 명령 줄까지만 기록된 상태의 색인
+    let workspace = prepare_fixture_workspace("skill-slash");
+    let folder = workspace.projects_dir.join("skill-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    let main_path = folder.join("sess-skill.jsonl");
+    fs::write(&main_path, SLASH_COMMAND_LINE).expect("명령 줄");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("명령 줄 색인");
+    assert!(load_skill_rows(&workspace.store).is_empty());
+
+    // 2. 나머지 도착: 슬래시 두 건만, 내장 명령·Skill 도구 본문·사람 글은 제외
+    let whole = format!("{SLASH_COMMAND_LINE}{SKILL_MAIN_TRANSCRIPT}");
+    fs::write(&main_path, &whole).expect("나머지 줄");
+    let summary = index_transcripts_once(&workspace.config, &workspace.store).expect("이어 색인");
+    assert_eq!(summary.counts.skill_loads, 2);
+    let text = |value: &str| value.to_string();
+    let expected = vec![
+        (text("slash:u-body"), text("core-memory"), text("main")),
+        (text("slash:u-body2"), text("tools:review"), text("main")),
+    ];
+    assert_eq!(load_skill_rows(&workspace.store), expected);
+
+    // 3. 분기 세션이 같은 uuid 줄을 복사해도 그대로
+    fs::write(folder.join("sess-fork.jsonl"), &whole).expect("분기 세션");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("분기 색인");
+    assert_eq!(load_skill_rows(&workspace.store), expected);
+
+    // 4. 스킬별 합계 (도구 1 + 슬래시 1)
+    let stats = workspace
+        .store
+        .query_skill_stats(SINCE, UNTIL)
+        .expect("스킬 통계");
+    let memory = stats
+        .iter()
+        .find(|row| row.skill == "core-memory")
+        .expect("core-memory");
+    assert_eq!(
+        (memory.calls, memory.tool_calls, memory.slash_calls),
+        (2, 1, 1)
+    );
+}
+
+#[test]
+fn preload_counts_only_in_subagent_transcripts() {
+    let workspace = prepare_fixture_workspace("skill-preload");
+    let folder = workspace.projects_dir.join("skill-folder");
+    let agents = folder.join("sess-skill").join("subagents");
+    fs::create_dir_all(&agents).expect("하위 폴더");
+    fs::write(agents.join("agent-abcdef0123.jsonl"), PRELOAD_LINE).expect("하위 기록");
+    let main_line = PRELOAD_LINE
+        .replace("u-pre", "u-main")
+        .replace("\"isSidechain\":true,\"agentId\":\"abcdef0123\",", "");
+    fs::write(folder.join("sess-skill.jsonl"), main_line).expect("메인 기록");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("색인");
+    assert_eq!(
+        load_skill_rows(&workspace.store),
+        vec![(
+            "preload:u-pre".to_string(),
+            "core-agent".to_string(),
+            "subagent#abcdef01".to_string()
+        )]
+    );
+}
+
+#[test]
+fn whole_skill_file_reads_count_per_skill_and_failed_reads_are_removed() {
+    // 1. 결과가 오기 전 색인: 시작된 읽기를 모두 셈
+    let workspace = prepare_fixture_workspace("skill-read");
+    let folder = workspace.projects_dir.join("skill-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    let main_path = folder.join("sess-skill.jsonl");
+    fs::write(&main_path, SKILL_READ_TRANSCRIPT).expect("읽기 기록");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("색인");
+    let read_keys = || -> Vec<String> {
+        load_skill_rows(&workspace.store)
+            .into_iter()
+            .map(|row| row.0)
+            .collect()
+    };
+    let counted = [
+        "read:toolu_R1:alpha",
+        "read:toolu_R1:beta",
+        "read:toolu_R2:gamma",
+        "read:toolu_R3:alpha",
+    ];
+    assert_eq!(read_keys()[..4], counted);
+    assert_eq!(read_keys()[4..], ["read:toolu_R9:epsilon"]);
+
+    // 2. 다음 실행에서 오류 결과가 오면 그 읽기만 빼고, 처음부터 다시 읽어도 같음
+    let with_failure = format!("{SKILL_READ_TRANSCRIPT}{FAILED_READ_LINE}");
+    fs::write(&main_path, with_failure).expect("오류 결과");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("이어 색인");
+    assert_eq!(read_keys(), counted);
+    workspace
+        .store
+        .with_conn(|conn| conn.execute("DELETE FROM index_cursors", []))
+        .expect("커서 비우기");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("다시 읽기");
+    assert_eq!(read_keys(), counted);
+}
+
+#[test]
+fn database_without_skill_loads_rereads_window_once() {
+    // 1. 표가 없던 이전 판 DB 흉내 (커서는 파일과 일치)
+    let workspace = prepare_fixture_workspace("skill-reread");
+    let folder = workspace.projects_dir.join("skill-folder");
+    fs::create_dir_all(&folder).expect("프로젝트 폴더");
+    fs::write(folder.join("sess-skill.jsonl"), SKILL_MAIN_TRANSCRIPT).expect("기록");
+    index_transcripts_once(&workspace.config, &workspace.store).expect("최초 색인");
+    let expected = load_skill_rows(&workspace.store);
+    assert_eq!(expected.len(), 2);
+    workspace
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TABLE skill_loads; DROP TABLE index_reread_skill_loads;")
+        })
+        .expect("이전 판 흉내");
+    let marker_count = |store: &crate::store::Store| -> i64 {
+        store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM index_reread_skill_loads", [], |row| {
+                    row.get(0)
+                })
+            })
+            .expect("표식 조회")
+    };
+
+    // 2. 열면 표식을 심고, 실패한 실행은 표식을 남김
+    let db_path = workspace.root.join("data").join("cm.sqlite");
+    let upgraded = crate::store::Store::open_store(&db_path).expect("업그레이드 열기");
+    assert_eq!(marker_count(&upgraded), 1);
+    upgraded
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE index_cursors RENAME TO index_cursors_saved; \
+                 CREATE TABLE index_cursors (path TEXT PRIMARY KEY);",
+            )
+        })
+        .expect("커서 표 고장 흉내");
+    index_transcripts_once(&workspace.config, &upgraded).expect_err("재읽기 실패");
+    assert_eq!(marker_count(&upgraded), 1);
+    upgraded
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE index_cursors; ALTER TABLE index_cursors_saved RENAME TO index_cursors;",
+            )
+        })
+        .expect("커서 표 복구");
+
+    // 3. 완료된 실행이 채우고 표식을 지움, 재열기는 다시 심지 않음
+    index_transcripts_once(&workspace.config, &upgraded).expect("재읽기");
+    assert_eq!(load_skill_rows(&upgraded), expected);
+    assert_eq!(marker_count(&upgraded), 0);
+    drop(upgraded);
+    let reopened = crate::store::Store::open_store(&db_path).expect("재열기");
+    assert_eq!(marker_count(&reopened), 0);
+    let after = index_transcripts_once(&workspace.config, &reopened).expect("이후 실행");
+    assert_eq!(after.files_changed, 0);
 }
 
 // 9. Skill 도구 입력 ----------------------------------------------------------

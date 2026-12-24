@@ -93,8 +93,11 @@ pub(crate) const STATS_TOOL_CALLS_SQL: &str = "SELECT agent, is_error, ts, tool_
     WHERE source = 'transcript' AND ts >= ?1 AND ts < ?2";
 
 // 스킬 호출 원본 (도구 이름·시각 인덱스 구간, 인덱스가 아직 없는 DB 는 ts 인덱스, detail 은 스킬 이름)
-pub(crate) const SKILL_CALLS_SQL: &str = "SELECT detail, agent, session_id, ts, is_error \
-    FROM tool_calls WHERE source = 'transcript' AND tool_name = 'Skill' AND ts >= ?1 AND ts < ?2";
+// 도구 호출 밖의 로드는 skill_loads 에서 종류와 함께 이어 붙임
+pub(crate) const SKILL_CALLS_SQL: &str = "SELECT detail, agent, session_id, ts, is_error, 'tool' \
+    FROM tool_calls WHERE source = 'transcript' AND tool_name = 'Skill' AND ts >= ?1 AND ts < ?2 \
+    UNION ALL SELECT skill, agent, session_id, ts, 0, kind \
+    FROM skill_loads WHERE ts >= ?1 AND ts < ?2";
 
 // 상세 카드 상위 목록·최근 목록 길이
 const SHARE_LIMIT: usize = 5;
@@ -286,11 +289,15 @@ pub struct AgentRunSummary {
 }
 
 // 8-1-3. 스킬 통계 행 ---------------------------------------------------------
-// Skill 도구 호출 기준 (슬래시 명령 직접 호출은 기록에 도구 호출이 없어 제외)
+// 호출 합계는 도구 호출·자동 로드·슬래시·파일 읽기 네 값의 합, 오류는 도구 호출만
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SkillStatsRow {
     pub skill: String,
     pub calls: u64,
+    pub tool_calls: u64,
+    pub preloads: u64,
+    pub slash_calls: u64,
+    pub file_reads: u64,
     pub errors: u64,
     pub sessions: u64,
     pub first_ts: String,
@@ -450,7 +457,10 @@ struct ProjectStatsTotals {
 // 9-2. 스킬 통계 누적 ---------------------------------------------------------
 #[derive(Default)]
 struct SkillStatsTotals {
-    calls: u64,
+    tool_calls: u64,
+    preloads: u64,
+    slash_calls: u64,
+    file_reads: u64,
     errors: u64,
     sessions: BTreeSet<String>,
     first_ts: String,
@@ -1596,9 +1606,15 @@ impl Store {
                 let session_id: String = row.get(2)?;
                 let call_ts: String = row.get(3)?;
                 let is_error: bool = row.get(4)?;
+                let kind: String = row.get(5)?;
                 let agent_type = agent_full.split('#').next().unwrap_or("");
                 let entry = grouped.entry(skill).or_default();
-                entry.calls += 1;
+                match kind.as_str() {
+                    "preload" => entry.preloads += 1,
+                    "slash" => entry.slash_calls += 1,
+                    "read" => entry.file_reads += 1,
+                    _ => entry.tool_calls += 1,
+                }
                 entry.errors += u64::from(is_error);
                 entry.sessions.insert(session_id);
                 keep_first_ts(&mut entry.first_ts, &call_ts);
@@ -1622,7 +1638,14 @@ impl Store {
                     totals.recent.truncate(RECENT_LIMIT);
                     SkillStatsRow {
                         skill,
-                        calls: totals.calls,
+                        calls: totals.tool_calls
+                            + totals.preloads
+                            + totals.slash_calls
+                            + totals.file_reads,
+                        tool_calls: totals.tool_calls,
+                        preloads: totals.preloads,
+                        slash_calls: totals.slash_calls,
+                        file_reads: totals.file_reads,
                         errors: totals.errors,
                         sessions: totals.sessions.len() as u64,
                         last_ts: totals
@@ -1941,7 +1964,7 @@ fn parse_outcome(text: &str) -> HookOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{IngestBatch, SessionRow};
+    use crate::core::model::{IngestBatch, SessionRow, SkillLoadKind, SkillLoadRow};
     use crate::transcript::test_support::{remove_temp_dir, unique_temp_dir};
 
     fn api_row(key: &str, ts: &str, model: &str, read: i64, create: i64) -> ApiRequestRow {
@@ -2601,10 +2624,99 @@ mod tests {
         );
         assert!(plans[1].contains("idx_tool_calls_ts"), "{}", plans[1]);
         assert!(
-            plans[2].contains("idx_tool_calls_name_ts (tool_name=? AND ts>? AND ts<?)"),
+            plans[2].contains("idx_tool_calls_name_ts (tool_name=? AND ts>? AND ts<?)")
+                && plans[2].contains("idx_skill_loads_ts (ts>? AND ts<?)"),
             "{}",
             plans[2]
         );
+        drop(store);
+        remove_temp_dir(&dir);
+    }
+
+    // 스킬 호출 합계는 네 종류의 합, 세션·시각·에이전트·최근은 모든 종류, 오류는 도구 호출만
+    #[test]
+    fn skill_stats_sum_tool_preload_slash_and_read_loads() {
+        // 1. 시드 (도구 2건 중 1건 오류, 로드 4건, 구간 밖 1건, 같은 키 1건)
+        let dir = unique_temp_dir("skill-sum");
+        let store = Store::open_store(&dir.join("cm.sqlite")).expect("DB 열기");
+        let tool = |key: &str, ts: &str, is_error: bool| ToolCallRow {
+            tool_name: "Skill".to_string(),
+            detail: "core-git".to_string(),
+            session_id: "sess-a".to_string(),
+            ..stats_tool_row(key, ts, "main", is_error, DataSource::Transcript)
+        };
+        let load = |key: &str, ts: &str, agent: &str, kind: SkillLoadKind| SkillLoadRow {
+            load_key: key.to_string(),
+            ts: ts.to_string(),
+            session_id: format!("sess-{agent}"),
+            agent: agent.to_string(),
+            skill: "core-git".to_string(),
+            kind,
+        };
+        let counts = store
+            .insert_batch(&IngestBatch {
+                tool_calls: vec![
+                    tool("s1", "2026-11-10T12:00:00.000Z", false),
+                    tool("s2", "2026-11-10T12:01:00.000Z", true),
+                ],
+                skill_loads: vec![
+                    load(
+                        "preload:1",
+                        "2026-11-10T11:00:00.000Z",
+                        "worker#w1",
+                        SkillLoadKind::Preload,
+                    ),
+                    load(
+                        "preload:2",
+                        "2026-11-10T13:00:00.000Z",
+                        "worker#w2",
+                        SkillLoadKind::Preload,
+                    ),
+                    load(
+                        "slash:1",
+                        "2026-11-10T12:02:00.000Z",
+                        "main",
+                        SkillLoadKind::Slash,
+                    ),
+                    load(
+                        "read:t:core-git",
+                        "2026-11-10T12:03:00.000Z",
+                        "main",
+                        SkillLoadKind::Read,
+                    ),
+                    load(
+                        "read:t:core-git",
+                        "2026-11-10T12:03:00.000Z",
+                        "main",
+                        SkillLoadKind::Read,
+                    ),
+                    load("slash:2", STATS_UNTIL, "main", SkillLoadKind::Slash),
+                ],
+                ..IngestBatch::default()
+            })
+            .expect("시드 적재");
+        assert_eq!(counts.skill_loads, 5);
+
+        // 2. 합계와 내역
+        let stats = store
+            .query_skill_stats(STATS_SINCE, STATS_UNTIL)
+            .expect("스킬 통계");
+        assert_eq!(stats.len(), 1);
+        let row = &stats[0];
+        assert_eq!((row.calls, row.errors, row.sessions), (6, 1, 4));
+        assert_eq!(
+            (
+                row.tool_calls,
+                row.preloads,
+                row.slash_calls,
+                row.file_reads
+            ),
+            (2, 2, 1, 1)
+        );
+        assert_eq!(row.first_ts, "2026-11-10T11:00:00.000Z");
+        assert_eq!(row.last_ts, "2026-11-10T13:00:00.000Z");
+        assert_eq!(row.agents.iter().map(|share| share.count).sum::<u64>(), 6);
+        assert_eq!(row.recent[0].name, "worker");
         drop(store);
         remove_temp_dir(&dir);
     }

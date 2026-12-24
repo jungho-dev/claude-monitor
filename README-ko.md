@@ -18,7 +18,7 @@
     - 내장 SQLite(WAL)를 쓰는 단일 실행 파일이며 Node, Python, 데이터베이스 서버가 필요 없음
     - localhost 포트 4개(`127.0.0.1`만): 관리 `47330`, OTLP `47331`, 게이트웨이 `47332`(기본 켜짐), 훅 `47333`
     - fail-closed 훅 체인: 가드가 응답하지 못하면 호출을 거부
-    - 핫 경로(훅 체인, 수집, 색인, 대시보드)에서는 자식 프로세스를 띄우지 않으며, 유일한 생성은 명령 없이 실행했을 때 한 번 일어나는 분리 `serve` 기동
+    - 핫 경로(훅 체인, 수집, 색인, 대시보드)에서는 자식 프로세스를 띄우지 않으며, 생성은 명령 없이 실행했을 때 한 번 일어나는 분리 `serve` 기동과 `power.keep_awake`가 켜진 동안 `serve`가 두는 작은 박동 자식 하나뿐
 5. **문서**
     - 영어 원문: [README.md](README.md)
     - 소스 트리, 런타임 구성, 데이터 흐름, 병합 규칙, 보안 경계: [ARCHITECTURE-ko.md](ARCHITECTURE-ko.md)
@@ -252,7 +252,7 @@ cargo uninstall claude-monitor
     - 설정: `settings.json`과 `.claude.json`에서 읽은 훅, MCP 서버, 에이전트, 진단
     - 리포트: 오늘이나 이번 주 리포트를 실시간으로 만들어 보여 주거나 저장된 지난 리포트를 보여 줌(리포트 참고)
     - 프로젝트: 프로젝트·git 브랜치별 사용량과, 스킬, MCP 서버, 플러그인, 에이전트, 모델별 비용 귀속 표(OTLP 메트릭 필요)
-    - 스킬: 설치된 스킬, `Skill` 도구 호출, 이름별 OTel 비용을 합친 표 하나
+    - 스킬: 설치된 스킬, 스킬 호출, 이름별 OTel 비용을 합친 표 하나이며, 호출 수는 `Skill` 도구 호출, 서브에이전트에 자동 로드된 스킬, `/이름` 슬래시 호출, `SKILL.md`를 처음부터 읽은 파일 읽기의 합계이고 상세 카드에 네 값을 따로 표시
     - 게이트웨이 탭은 없음: 게이트웨이 타이밍은 `GET /api/gateway`와 일일 리포트로 볼 수 있고, 개요는 게이트웨이 포트를 상태 점으로 보여 줌
 2. **키**
     - `1`-`9`, `Tab`, `Shift-Tab`: 탭 전환
@@ -333,7 +333,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs`는 상류 응답 헤더를 기다리는 시간의 상한(시간 초과 시 `504`)이며, 헤더가 도착한 뒤 스트리밍 본문에는 기한이 없음
     - `hooks.rewrite_notice`(기본 `true`)는 훅의 `additionalContext`에 `[cm]` 재작성 안내를 붙이며, `false`이면 가드 자신의 컨텍스트만 남김
     - `report.language`(`"ko"` 또는 `"en"`, 기본 `"en"`)는 예약 리포트 본문의 언어를 정함
-    - `power.enabled`는 대기 감시 스레드를 시작하고, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있으면 Windows에 시스템 절전 유예(`ES_SYSTEM_REQUIRED`, `ES_DISPLAY_REQUIRED`는 쓰지 않음)를 요청하며, 감시 주기 사이에 벽시계가 `power.gap_threshold_secs`보다 크게 건너뛰면 대기 구간으로 기록
+    - `power.enabled`는 대기 감시 스레드를 시작하고, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있으면 Windows에 시스템 절전 유예(`PowerRequestSystemRequired`와 `PowerRequestExecutionRequired`를 건 전원 요청 객체 하나, `PowerRequestDisplayRequired`는 쓰지 않음)를 요청하며, 박동 자식의 두 박동 사이(`power.keep_awake`가 꺼졌거나 자식이 없으면 두 감시 주기 사이)가 `power.gap_threshold_secs`보다 크게 벌어지면 대기 구간으로 기록
 
 ```toml
 # data_dir = "C:/Users/<user>/.config/claude-monitor"
@@ -514,8 +514,10 @@ gap_threshold_secs = 60
 7. **관리 읽기**
     - 관리 포트의 `GET` 엔드포인트는 토큰이 필요 없으며, Host와 Origin 검사 뒤에서 메타데이터만 반환
 8. **대기**
-    - 정책이 화면을 끄는 Modern Standby(S0) PC에서 Windows가 시스템 필요 요청을 따르는지는 검증하지 못함: 요청을 유지한 채 기록된 대기 구간은 알림과 `serve.log`에 `절전 유예 중`으로 표시됨
-    - 구간은 프로세스 전체가 멈췄을 때만 보이므로 대기 없는 네트워크 끊김은 감지하지 못하며, 벽시계가 `power.gap_threshold_secs`보다 크게 앞으로 건너뛴 경우(수동이나 NTP 보정)도 구간으로 기록
+    - Modern Standby(S0) PC에서 시스템 필요 요청만으로는 "Screen Off Request"(Kernel-Power 이벤트 506) 뒤의 대기를 막지 못함: 요청을 유지했는데도 Windows가 데스크톱 프로세스를 모두 멈춤. 추가한 실행 필요 요청이 이를 바꾸는지는 검증하지 못했으며, Microsoft 문서는 호출한 프로세스에만 적용된다고 설명
+    - Windows는 사용자가 절전을 시작하면(전원 버튼, 덮개 닫기, 시작 메뉴) 전원 요청을 끝내고 배터리에서는 절전 시간 초과 5분 뒤에 끝냄: `serve`는 대기 구간을 기록할 때마다 다시 요청
+    - 요청을 유지한 채 기록된 대기 구간은 알림과 `serve.log`에 `절전 유예 중`으로 표시되고, `serve.log`에는 요청 시작과 해제도 남음
+    - 구간은 일반 프로세스가 멈췄을 때만 보이므로 대기 없는 네트워크 끊김은 감지하지 못하며, 벽시계가 `power.gap_threshold_secs`보다 크게 앞으로 건너뛴 경우(수동이나 NTP 보정)도 구간으로 기록
 9. **상태 줄**
     - 공식 5시간·7일 값은 `statusline` 명령으로만 데이터베이스에 도착하므로, 없으면 `status --once`는 알 수 없음을 보고하고 캐시 타이머 카드는 설정 안내를 보여 줌
 10. **보존**

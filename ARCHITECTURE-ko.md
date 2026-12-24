@@ -68,8 +68,8 @@ claude-monitor/
 │   ├── transcript/
 │   │   ├── mod.rs : 증분 색인기, 1회 실행, 주기 루프
 │   │   ├── files.rs : projects 폴더의 최근 jsonl 탐색
-│   │   ├── scan.rs : 오프셋 이후 완결 줄 읽기, 행 생성(프로젝트 폴더 이름, git 브랜치, 5분·1시간 캐시 쓰기 분리)
-│   │   ├── lines.rs : 줄 최소 역직렬화(cwd, git 브랜치, 캐시 쓰기 분리), 가드 거부 문구 판독
+│   │   ├── scan.rs : 오프셋 이후 완결 줄 읽기, 행 생성(프로젝트 폴더 이름, git 브랜치, 5분·1시간 캐시 쓰기 분리, 스킬 로드)
+│   │   ├── lines.rs : 줄 최소 역직렬화(cwd, git 브랜치, 캐시 쓰기 분리, 스킬 이름), 가드 거부 문구 판독
 │   │   ├── tests.rs : 합성 기록 색인 테스트
 │   │   └── test_support.rs : 임시 폴더와 테스트 설정
 │   ├── report/
@@ -86,7 +86,7 @@ claude-monitor/
 │   │   ├── doctor.rs : 데이터 폴더, 포트, 중계 대상, 훅 등록, 허용 URL, 텔레메트리, 게이트웨이, projects 폴더 점검
 │   │   └── tests.rs : fixture Claude 홈을 쓴 목록·진단 테스트
 │   ├── power/
-│   │   ├── mod.rs : 대기 감시 스레드, 절전 유예 요청(Win32 직접 선언), 시작 시 저장소에서 복원하고(실패했으면 다음 구간 기록 전에 저장된 최대 번호를 다시 읽음) 별도 스레드에서 저장하는 대기 구간 기록
+│   │   ├── mod.rs : 대기 감시 스레드, 절전 유예 요청(Win32 직접 선언), 박동 자식과 그 감시 스레드, 시작 시 저장소에서 복원하고(실패했으면 다음 구간 기록 전에 저장된 최대 번호를 다시 읽음) 별도 스레드에서 저장하는 대기 구간 기록
 │   │   └── tests.rs : 대기 감지, 유예 유지·해제, 구간 저장·복원 테스트
 │   └── tui/
 │       ├── mod.rs : 터미널 진입·복원, 변화 시에만 다시 그리는 이벤트 루프(AppState::tick 호출, 대기 시간을 누름 마감까지로 줄임), 시작 시 상태 불러오기, 오늘이 자정을 넘으면 시계를 따라감, SaveState는 터미널 가드가 소유한 상태 저장 스레드에 쓰기를 맡김, 명령 전달, 크기 변경 시 카드 이동 취소
@@ -116,7 +116,7 @@ claude-monitor/
 │           ├── tables.rs : 도구·훅 탭: 표 카드(도구: 호출, 오류, 평균, 최대, 합계, 오류율, 시간 비중, 훅: 횟수, 평균, 합계, 절약 시간, 비중)와 상세 카드
 │           ├── models.rs : 모델·에이전트 탭: 통계 표(평균·합계 대기, 추정 비용, 마지막 시각, 모델 표에는 요청당 토큰), 상세 카드, 캐시 붕괴 후보, 캐시 타이머 카드
 │           ├── projects.rs : 프로젝트 탭: 프로젝트·브랜치별 사용량 표(대기 합계, 요청당 토큰), 상세 카드, 스킬·MCP 서버·플러그인·에이전트·모델별 비용 귀속 표
-│           ├── skills.rs : 스킬 탭: 설치 목록, Skill 도구 호출, OTel 비용을 이름으로 합친 스킬 표와 상세 카드
+│           ├── skills.rs : 스킬 탭: 설치 목록, 스킬 호출(도구, 자동 로드, 슬래시, 파일 읽기), OTel 비용을 이름으로 합친 스킬 표와 호출 구성을 보여 주는 상세 카드
 │           ├── settings.rs : 훅·MCP·에이전트·진단 표 카드와 보조 줄
 │           ├── report.rs : 일일·주간 리포트 뷰어
 │           └── render_matrix.rs : 버퍼 렌더 점검(테스트 전용): 모든 탭을 두 언어로 60x16, 100x30, 130x40에서 확인, 정확한 칸, 적중 영역, 소스 규칙 검사
@@ -155,7 +155,8 @@ claude-monitor/
     - 관리, OTLP, 훅(`hooks.enabled`일 때), 기록 색인기(`indexer.enabled`일 때), 리포트 스케줄러(`report.enabled`일 때)가 작업 하나씩으로 돌아감
     - 게이트웨이는 전용 OS 스레드 `cm-gateway`에서 worker 2개짜리 자체 multi-thread 런타임으로 실행하며, 기본 켜짐이고 `gateway.enabled = false`일 때만 생략
     - 이렇게 나누면 긴 스트리밍 중계가 훅·색인 부하와 섞이지 않음
-    - `power.enabled`(기본값)이면 일반 OS 스레드 `cm-power`가 5초마다 돌며, `SetThreadExecutionState`는 절전 유예를 호출한 스레드에 묶으므로 이 스레드 하나가 설정과 해제를 모두 맡음
+    - `power.enabled`(기본값)이면 일반 OS 스레드 `cm-power`가 5초마다 돌며, 전원 요청 객체를 소유하는 이 스레드 하나가 설정과 해제를 모두 맡음
+    - `power.keep_awake`이면 `cm-power-beat` 스레드가 같은 exe의 숨은 `power-beat` 명령을 띄우고 5초마다 오는 박동 시각을 기록하며, 자식은 전원 요청이 없으므로 Windows가 `serve`만 계속 실행해도 에이전트와 함께 멈춤
     - 시작할 때 이 스레드가 저장된 대기 구간을 기록으로 다시 불러오고, 새 대기 구간은 단명 스레드 `cm-power-save`가 `standby_gaps`에 기록하므로 DB 경합이 주기를 막지 않음
     - 그 복원이 실패하면 기록이 1부터 다시 세므로, 첫 구간 저장 때 다음 구간을 기록하기 전에 저장된 최대 번호를 다시 읽어 번호가 저장된 행과 겹치지 않게 함
     - 서버를 띄운 뒤 일반 OS 스레드 `cm-query-index`가 자체 DB 연결로 빠진 조회 인덱스를 만들고 끝남(데이터 저장소의 마이그레이션 참고)
@@ -242,7 +243,8 @@ flowchart LR
 4. **훅 경로**
     - Claude Code가 PreToolUse 페이로드를 `/hook/pretool-chain`으로 보내며, 판정은 다음 다이어그램에 나옴
 5. **대기 경로**
-    - 주기마다 벽시계를 이전 주기와 비교하며, `power.gap_threshold_secs`를 넘는 도약은 최신 대기나 절전으로 프로세스 전체가 멈췄던 구간이므로 대기 구간으로 봄
+    - 주기마다 마지막 박동 시각을 이전 값과 비교하며, `power.gap_threshold_secs`를 넘는 도약은 최신 대기나 절전으로 일반 프로세스가 멈췄던 구간이므로 대기 구간으로 봄. 박동 자식이 없으면 주기의 벽시계로 비교
+    - Windows가 대기 진입 때 요청을 끝낼 수 있으므로, 구간이 생기면 요청을 버리고 작업이 이어지는 동안 같은 주기에서 다시 요청
     - 활동 표식은 게이트웨이 요청 카운터와 훅 호출 카운터의 합이며, 표식이 바뀌거나 게이트웨이 스트림이 열려 있으면 `power.awake_grace_secs` 동안 절전 유예를 유지
     - 각 대기 구간은 직전 주기가 활동에서 `power.awake_grace_secs` 안이었는지를 `active`로 가지며, 벽시계 역행은 활동 없음으로 봄
     - `cm-power` 스레드의 drop guard는 스레드가 끝나면 유예 표시를 해제하고 warn 알림을 보냄
@@ -378,7 +380,7 @@ sequenceDiagram
 5. **설정, 프로젝트, 스킬, 리포트 탭**
     - 설정: 훅, MCP 서버, 에이전트, 진단을 같은 머리글 정렬과 끌 수 있는 열을 가진 표 카드로 보여 주며, 허용 목록, 적재 경고, 스킬과 env 요약은 표 행 아래 보조 줄로 이어지고 진단의 해결 힌트는 메시지 칸에 둠
     - 프로젝트: 프로젝트·브랜치 표(요청, 세션, 토큰, 캐시 쓰기, 추정 비용, 마지막 확인, 대기, 요청당 토큰)와 상세 카드, 스킬, MCP 서버, 플러그인, 에이전트, 모델별 비용 귀속 표. `d`가 차원을 순환하고 선택은 상태 파일에 저장되며, 표는 OTLP 메트릭이 필요
-    - 스킬: 설치된 스킬, `Skill` 도구 호출, 이름별 OTel 비용을 합친 표 하나(Skill, Inst, Calls, Errors, Sess, Caller, Cost, Desc, Last, In, Out)와 상세 카드. OTel 데이터가 없는 스킬의 Cost, In, Out 칸은 `-`
+    - 스킬: 설치된 스킬, 스킬 호출, 이름별 OTel 비용을 합친 표 하나(Skill, Inst, Calls, Errors, Sess, Caller, Cost, Desc, Last, In, Out)와 상세 카드. Calls는 `Skill` 도구 호출(`tool_calls`)과 `skill_loads`의 자동 로드·슬래시·파일 읽기 행을 합한 값이고, 상세 카드는 호출 줄 아래에 네 값을 나눠 보여 주며, Errors는 도구 호출만 셈. OTel 데이터가 없는 스킬의 Cost, In, Out 칸은 `-`
     - 리포트: 박스 표를 그대로 보여 주고 옛 파이프 표 리포트는 박스 표로 바꿔 보여 줌. 오늘 리포트를 실시간으로 만들어 열고, `v`로 주간 보기를 전환하면 이번 주를 실시간으로 만들어 열며, `Left`와 `Right`는 한 주씩 이동(현재 주를 넘지 않음)
     - 리포트 탭은 표시 언어를 따름: 실시간 리포트는 그 언어로 만들고, `L`이 다시 불러오며, `g`는 생성한 리포트를 그 언어로 저장함. 지난 날이나 주의 저장된 리포트는 다시 생성하기 전까지 만든 언어를 유지
     - 대시보드의 오늘은 자정을 넘어 시계를 따라감: 오늘이나 이번 주를 보던 리포트 화면은 새 날이나 새 주로 옮겨 실시간으로 만들고, 지난 날이나 주는 그대로 둠
@@ -435,6 +437,8 @@ sequenceDiagram
 2. **테이블**
     - `api_requests`: 모델 요청 1건, 고유 `request_key`, 출처, 모델, 에이전트, 세션, 토큰 카운터 4종, `cache_creation_5m_tokens`, `cache_creation_1h_tokens`, `duration_ms`, `first_byte_ms`, `first_token_ms`, `status`, `git_branch`, `project`(폴더 이름만), `ts`·세션·에이전트·`ts`·출처·`ts` 인덱스
     - `tool_calls`: 도구 호출 1건, 고유 `tool_use_id`, 도구 이름, 소요 시간, 오류 여부와 종류, `detail`(`Skill` 호출은 스킬 이름, `Agent` 호출은 `<subagent_type>|<model>|<effort>`이며 생략한 모델·effort는 `-`, 빈 `detail`은 같은 `tool_use_id`를 기록에서 다시 읽을 때 채워짐), `ts`·도구 이름·`ts` 인덱스
+    - `skill_loads`: 기록에서 읽은 `Skill` 도구 밖의 스킬 로드 1건, 고유 `load_key`, 세션, 에이전트, 스킬 이름, `kind`(`preload`는 서브에이전트가 시작할 때 자동 로드된 스킬, `slash`는 사용자가 `/이름`으로 시작한 스킬, `read`는 `skills/<이름>/SKILL.md`를 처음부터 읽은 파일 읽기로 스킬마다 한 행이며 실패한 읽기는 삭제), `ts` 인덱스
+    - `index_backfill_pending`, `index_reread_agent_detail`, `index_reread_skill_loads`: 전체 다시 읽기 대기를 나타내는 한 행짜리 표식(마이그레이션 참고)
     - `hook_events`: 훅 판정 1건, 고유 `event_key`, route, 가드 라벨, 결과, detail, 소요 시간, `saved_ms`, `ts`·세션·`ts`·결과·`ts` 인덱스
     - `sessions`: 세션 1개, 처음·마지막 시각과 프로젝트 폴더 이름
     - `index_cursors`: 기록 파일 1개, 크기, 수정 시각, 읽은 오프셋, 이어 읽기 상태
@@ -449,7 +453,8 @@ sequenceDiagram
     - 열을 추가했을 때는 `index_cursors`의 모든 행도 삭제해 다음 색인기 실행이 백필 구간을 다시 읽어 새 열을 채우며, 두 번째 열기는 아무것도 추가하지 않고 커서를 유지
     - 같은 단계가 `index_backfill_pending` 표식을 남기며, 새 바이너리의 다음 색인기 실행이 커서를 한 번 더 비우고 표식을 지움
     - `PRAGMA user_version` 4: OTLP 선점·가림 이름 도구 행이나 빈 `detail`의 `Agent` 행이 있는 이전 DB에 `index_reread_agent_detail` 표식을 한 번 남기며, 이전 바이너리는 이 테이블을 모르므로 표식을 지울 수 없음
-    - 표식이 있는 동안 새 바이너리의 다음 색인기 실행은 저장된 커서를 믿지 않고 백필 구간 전체를 다시 읽으며(커서를 지우지 않으므로 함께 도는 이전 색인기가 파일을 건너뛰게 만들 수 없음), 일부 기록 파일이 없어도 끝나면 표식을 지우고, 실패한 실행은 다음 실행을 위해 표식을 남기며, 있지만 목록을 읽지 못한 기록 루트는 빈 목록으로 읽는 대신 실행을 실패시킴
+    - `skill_loads` 테이블이 없던 때에 색인된 DB에는 그 테이블을 만드는 트랜잭션에서 `index_reread_skill_loads` 표식을 남기므로, 표식은 한 번만 생기고 백필 구간의 스킬 로드가 채워짐
+    - 두 다시 읽기 표식 중 하나라도 있는 동안 새 바이너리의 다음 색인기 실행은 저장된 커서를 믿지 않고 백필 구간 전체를 다시 읽으며(커서를 지우지 않으므로 함께 도는 이전 색인기가 파일을 건너뛰게 만들 수 없음), 일부 기록 파일이 없어도 끝나면 두 표식을 모두 지우고, 실패한 실행은 다음 실행을 위해 표식을 남기며, 있지만 목록을 읽지 못한 기록 루트는 빈 목록으로 읽는 대신 실행을 실패시킴
     - `indexer.backfill_days`보다 오래되었거나 기록 파일이 사라진 `Agent` 행은 빈 `detail`로 남음
     - 조회 인덱스 3개(`api_requests` 출처·`ts`, `tool_calls` 도구 이름·`ts`, `hook_events` 결과·`ts`)는 `serve`와 `index` 명령만 `Store::build_query_indexes`로 만들고 대시보드와 `report`는 만들지 않으며, `index`는 색인 전에 만듦
     - `serve`는 서버를 띄운 뒤 자체 연결을 쓰는 OS 스레드 `cm-query-index`에서 만들므로 `/health` 준비와 훅 포트는 생성을 기다리지 않으며, 인덱스 하나를 만드는 동안 훅이나 색인기의 저장소 쓰기는 최대 5초 busy timeout까지 기다림
@@ -469,6 +474,7 @@ sequenceDiagram
 1. **키**
     - `api_requests.request_key`: 기록은 message id, OTLP는 `otlp:<request_id>`(없으면 `client_request_id`, 그것도 없으면 세션·시각·순번), 게이트웨이는 `gw:<millis>:<counter>`
     - `tool_calls.tool_use_id`: 기록과 OTLP가 공유
+    - `skill_loads.load_key`: 기록 줄의 uuid를 쓰는 `preload:<uuid>`와 `slash:<uuid>`, 그리고 `read:<tool_use_id>:<스킬>`이며, 재개하거나 분기한 세션이 복사한 줄은 uuid가 같으므로 한 번만 저장
     - `hook_events.event_key`: 훅 서버는 `hook-<millis>-<pid>-<seq>`, 기록은 `transcript:<tool_use_id>:deny`, OTLP는 `otlp:<세션>:<순번 또는 시각>:<훅 이름>`
     - `otel_events.event_key`: `otlp:<세션>:<에이전트>:<순번 또는 시각>:<이벤트 이름>`, 도구 판정은 `:<tool_use_id>`가 붙음
 2. **같은 출처의 같은 키**
@@ -478,6 +484,7 @@ sequenceDiagram
     - 도구 완료는 `duration_ms`가 비어 있을 때만 시작·완료 시각 차이로 채움
 3. **요청 합계**
     - 요청 수, 토큰 합계, 모델 대기, 모델·에이전트 사용량, 캐시 붕괴, 분당 추이는 `source = 'transcript'` 행만 읽으므로 같은 요청의 OTLP·게이트웨이 행이 두 번 세어지지 않음
+    - 입력·출력·캐시 읽기·캐시 쓰기 토큰의 합이 정확히 200,500 또는 1,000,500(모델 창 + 500)인 서브에이전트 기록 행은 사이드 패널의 강제 압축이 부풀린 기록이므로, 캐시 읽기는 0으로 저장하고 나머지 값은 그대로 둠; 합이 같은 메인 행은 전부 셈
     - 게이트웨이 지연은 `source = 'gateway'` 행만 읽고, 리포트는 출처별 행 수를 출력
 4. **훅 거부**
     - 거부는 두 곳에서 보임: 기록의 거부된 도구 결과와 훅 서버
@@ -531,9 +538,10 @@ sequenceDiagram
 8. **자식 프로세스**
     - `serve::ensure_background_serve`는 `serve`와 같은 exe를 분리 실행하며, 명령 없이 실행하거나 `start`를 실행했을 때 관리 포트가 응답하지 않을 경우 한 번만 실행
     - `statusline --wrap`은 사용자가 `--` 뒤에 준 명령 하나를 띄워 같은 stdin을 주며, `build.rs`는 빌드 시점에 빌드 도구를 띄움
+    - `serve`는 `power.keep_awake`가 켜진 동안 같은 exe의 `power-beat` 자식 하나를 두며, 자식은 출력 파이프가 끊기면 끝남(`serve` 종료 뒤 최대 5초)
     - 훅 체인, 수집, 색인, 대시보드 경로는 아무것도 띄우지 않음
 9. **OS 전원 요청**
-    - 대기 감시의 OS import는 `kernel32!SetThreadExecutionState` 하나이며 `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` 또는 `ES_CONTINUOUS`로만 호출하고, `ES_DISPLAY_REQUIRED`는 설정하지 않으므로 화면 끄기·잠금 정책은 그대로 동작
+    - 대기 감시는 `kernel32`에서 `PowerCreateRequest`, `PowerSetRequest`, `PowerClearRequest`, `CloseHandle`을 가져와 `PowerRequestSystemRequired`와 `PowerRequestExecutionRequired`를 설정하고, `PowerRequestDisplayRequired`는 설정하지 않으므로 화면 끄기·잠금 정책은 그대로 동작
     - 대시보드는 `tui/win_ctrl.rs`에 창·콘솔 글꼴 호출(`user32`, `kernel32`)을 따로 선언하며, 대시보드를 실행하는 터미널 창만 건드림
 10. **개인정보 필터**
     - statusline 명령은 고정 경로로 필드를 고르며 `transcript_path`, `cwd`, 작업 공간, 세션 이름, PR, 워크트리 값은 읽거나 전송하거나 저장하지 않음

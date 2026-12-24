@@ -1,6 +1,8 @@
 //! power/tests.rs
 //! 대기 구간 판정, 절전 유예 전환, 구간 저장·복원 테스트.
 
+#[cfg(windows)]
+use super::AwakeRequest;
 use super::{MonitorTick, PowerState, StandbyGap, persist_gap};
 use crate::core::config::PowerConfig;
 use crate::core::model::LiveEvent;
@@ -26,19 +28,20 @@ fn detected_gap(start_ms: i64, end_ms: i64, active: bool) -> StandbyGap {
 fn advance_tick_reports_gap_with_activity_before_standby() {
     let config = PowerConfig::default();
     let mut tick = MonitorTick {
-        last_wall_ms: BASE_MS,
+        last_alive_ms: BASE_MS,
         last_activity_ms: i64::MIN,
         last_mark: 0,
+        was_active: false,
     };
 
     // 1. 정상 주기 (활동 표식 변화)
-    let normal = tick.advance_tick(BASE_MS + 5_000, 1, false, &config);
+    let normal = tick.advance_tick(BASE_MS + 5_000, BASE_MS + 5_000, 1, false, &config);
     assert_eq!(normal.gap, None);
     assert!(normal.active);
 
     // 2. 14분 도약은 활동 중 구간
     let resumed_ms = BASE_MS + 5_000 + 14 * MINUTE_MS;
-    let jumped = tick.advance_tick(resumed_ms, 1, false, &config);
+    let jumped = tick.advance_tick(resumed_ms, resumed_ms, 1, false, &config);
     assert_eq!(
         jumped.gap,
         Some(detected_gap(BASE_MS + 5_000, resumed_ms, true))
@@ -47,8 +50,52 @@ fn advance_tick_reports_gap_with_activity_before_standby() {
 
     // 3. 활동 없던 상태의 도약
     let idle_ms = resumed_ms + 20 * MINUTE_MS;
-    let idle = tick.advance_tick(idle_ms, 1, false, &config);
+    let idle = tick.advance_tick(idle_ms, idle_ms, 1, false, &config);
     assert_eq!(idle.gap, Some(detected_gap(resumed_ms, idle_ms, false)));
+}
+
+// 2-1. 박동만 멈춘 대기 -------------------------------------------------------
+#[test]
+fn stalled_beat_is_one_gap_while_monitor_keeps_ticking() {
+    let config = PowerConfig::default();
+    let mut tick = MonitorTick {
+        last_alive_ms: BASE_MS,
+        last_activity_ms: i64::MIN,
+        last_mark: 0,
+        was_active: false,
+    };
+    let beat_ms = BASE_MS + 5_000;
+    assert!(
+        tick.advance_tick(beat_ms, beat_ms, 1, false, &config)
+            .active
+    );
+
+    // 1. 박동 정지 14분 동안 구간 없음, 유예는 활동 기준으로 끝남
+    for step in 1..=168 {
+        let stalled = tick.advance_tick(beat_ms + step * 5_000, beat_ms, 1, false, &config);
+        assert_eq!(stalled.gap, None);
+        assert_eq!(stalled.hold, step * 5 < 600);
+    }
+
+    // 2. 첫 박동에서 구간 1건, 활동 여부는 정지 직전 상태
+    let resumed_ms = beat_ms + 14 * MINUTE_MS + 5_000;
+    let resumed = tick.advance_tick(resumed_ms, resumed_ms, 1, false, &config);
+    assert_eq!(resumed.gap, Some(detected_gap(beat_ms, resumed_ms, true)));
+    let next_ms = resumed_ms + 5_000;
+    assert_eq!(
+        tick.advance_tick(next_ms, next_ms, 1, false, &config).gap,
+        None
+    );
+}
+
+// 2-2. 유예 요청 획득·해제 ----------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn awake_request_is_accepted_repeatedly_by_windows() {
+    for _ in 0..3 {
+        let request = AwakeRequest::acquire().expect("유예 요청");
+        drop(request);
+    }
 }
 
 // 3. 절전 유예 전환 -----------------------------------------------------------
@@ -57,41 +104,67 @@ fn advance_tick_holds_within_grace_and_releases_after() {
     let config = PowerConfig::default();
     let grace_ms = i64::try_from(config.awake_grace_secs * 1000).expect("유예 ms");
     let mut tick = MonitorTick {
-        last_wall_ms: BASE_MS,
+        last_alive_ms: BASE_MS,
         last_activity_ms: i64::MIN,
         last_mark: 0,
+        was_active: false,
     };
 
     // 1. 활동 없음
-    assert!(!tick.advance_tick(BASE_MS + 5_000, 0, false, &config).hold);
+    assert!(
+        !tick
+            .advance_tick(BASE_MS + 5_000, BASE_MS + 5_000, 0, false, &config)
+            .hold
+    );
 
     // 2. 표식 변화로 유예 시작, 유예 안 유지
-    assert!(tick.advance_tick(BASE_MS + 10_000, 3, false, &config).hold);
     assert!(
-        tick.advance_tick(BASE_MS + 10_000 + grace_ms - 1, 3, false, &config)
+        tick.advance_tick(BASE_MS + 10_000, BASE_MS + 10_000, 3, false, &config)
             .hold
+    );
+    assert!(
+        tick.advance_tick(
+            BASE_MS + 10_000 + grace_ms - 1,
+            BASE_MS + 10_000 + grace_ms - 1,
+            3,
+            false,
+            &config
+        )
+        .hold
     );
 
     // 3. 유예 경과 후 해제, 스트림 중이면 다시 유지
     assert!(
         !tick
-            .advance_tick(BASE_MS + 10_000 + grace_ms, 3, false, &config)
+            .advance_tick(
+                BASE_MS + 10_000 + grace_ms,
+                BASE_MS + 10_000 + grace_ms,
+                3,
+                false,
+                &config
+            )
             .hold
     );
     assert!(
-        tick.advance_tick(BASE_MS + 20_000 + grace_ms, 3, true, &config)
-            .hold
+        tick.advance_tick(
+            BASE_MS + 20_000 + grace_ms,
+            BASE_MS + 20_000 + grace_ms,
+            3,
+            true,
+            &config
+        )
+        .hold
     );
 
     // 4. 시계 역행은 유예 종료
-    assert!(!tick.advance_tick(BASE_MS, 3, false, &config).hold);
+    assert!(!tick.advance_tick(BASE_MS, BASE_MS, 3, false, &config).hold);
 
     // 5. keep_awake 끔 (활동 판정은 유지)
     let off = PowerConfig {
         keep_awake: false,
         ..PowerConfig::default()
     };
-    let disabled = tick.advance_tick(BASE_MS + 5_000, 9, true, &off);
+    let disabled = tick.advance_tick(BASE_MS + 5_000, BASE_MS + 5_000, 9, true, &off);
     assert!(!disabled.hold);
     assert!(disabled.active);
 }

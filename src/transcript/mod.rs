@@ -67,11 +67,12 @@ pub fn index_transcripts_with_events(
     if store.consume_index_backfill()? {
         eprintln!("[cm] 색인 커서 초기화: 새 열 백필을 위해 전체 다시 읽음");
     }
-    // 판 갱신 재읽기 표식 (0.1.4 이하는 모르는 테이블): 저장된 커서를 무시하고 구간 전체를 다시 읽은 뒤 지움
+    // 판 갱신 재읽기 표식 (이전 판은 모르는 테이블): 저장된 커서를 무시하고 구간 전체를 다시 읽은 뒤 지움
     // (같이 도는 이전 바이너리가 커서를 다시 채워도 건너뛰지 않음, 실행이 중간에 실패하면 표식이 남아 다음 실행이 다시 읽음)
     let reread: bool = store.with_conn(|conn| {
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM index_reread_agent_detail)",
+            "SELECT EXISTS (SELECT 1 FROM index_reread_agent_detail) \
+             OR EXISTS (SELECT 1 FROM index_reread_skill_loads)",
             [],
             |row| row.get(0),
         )
@@ -132,11 +133,17 @@ pub fn index_transcripts_with_events(
             }
         }
 
-        // 4. 묶음 적재 (호출 시작 먼저, 완료는 이후)
+        // 4. 묶음 적재 (호출 시작·스킬 로드 먼저, 완료는 이후)
         let mut batches: Vec<IngestBatch> = Vec::new();
         for rows in output.batch.tool_calls.chunks(COMMIT_CHUNK_ROWS) {
             batches.push(IngestBatch {
                 tool_calls: rows.to_vec(),
+                ..IngestBatch::default()
+            });
+        }
+        for rows in output.batch.skill_loads.chunks(COMMIT_CHUNK_ROWS) {
+            batches.push(IngestBatch {
+                skill_loads: rows.to_vec(),
                 ..IngestBatch::default()
             });
         }
@@ -191,6 +198,7 @@ pub fn index_transcripts_with_events(
             summary.counts.api_requests += counts.api_requests;
             summary.counts.tool_calls += counts.tool_calls;
             summary.counts.tool_completions += counts.tool_completions;
+            summary.counts.skill_loads += counts.skill_loads;
             summary.counts.hook_events += counts.hook_events;
             summary.counts.sessions += counts.sessions;
         }
@@ -214,7 +222,11 @@ pub fn index_transcripts_with_events(
 
     // 5-1. 재읽기 완료 (없어진·읽지 못한 파일이 있어도 한 번으로 끝냄)
     if reread {
-        store.with_conn(|conn| conn.execute("DELETE FROM index_reread_agent_detail", []))?;
+        store.with_conn(|conn| {
+            conn.execute_batch(
+                "DELETE FROM index_reread_agent_detail; DELETE FROM index_reread_skill_loads;",
+            )
+        })?;
     }
 
     // 6. 이벤트 정렬·상한

@@ -448,6 +448,10 @@ pub fn sample_state_with_tables() -> AppState {
         SkillStatsRow {
             skill: "frontend-tui".to_string(),
             calls: 6,
+            tool_calls: 3,
+            preloads: 2,
+            slash_calls: 1,
+            file_reads: 0,
             errors: 1,
             sessions: 2,
             first_ts: "2026-11-14T22:10:00Z".to_string(),
@@ -464,6 +468,10 @@ pub fn sample_state_with_tables() -> AppState {
         SkillStatsRow {
             skill: "core-response".to_string(),
             calls: 3,
+            tool_calls: 3,
+            preloads: 0,
+            slash_calls: 0,
+            file_reads: 0,
             errors: 0,
             sessions: 3,
             first_ts: "2026-11-14T23:00:00Z".to_string(),

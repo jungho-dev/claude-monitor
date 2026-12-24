@@ -1,5 +1,5 @@
 //! tui/views/skills.rs
-//! 스킬 탭: 설치 목록·Skill 도구 호출·OTel 비용을 이름으로 합친 스킬 표와 선택 스킬 상세 카드.
+//! 스킬 탭: 설치 목록·스킬 호출(도구·자동 로드·슬래시·파일 읽기)·OTel 비용을 이름으로 합친 스킬 표와 선택 스킬 상세 카드.
 
 use crate::inventory::Inventory;
 use crate::store::metrics::AttributionDimension;
@@ -24,8 +24,8 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
 use std::collections::BTreeMap;
 
-// 상세 카드 기본 높이 (항목 7줄 + 호출 에이전트·최근 호출 구역 + 테두리), 표는 머리글과 몇 행을 남김
-const SKILL_DETAIL_HEIGHT: u16 = 17;
+// 상세 카드 기본 높이 (항목 8줄 + 호출 에이전트·최근 호출 구역 + 테두리), 표는 머리글과 몇 행을 남김
+const SKILL_DETAIL_HEIGHT: u16 = 18;
 const SKILL_TABLE_MIN: u16 = 5;
 const SKILL_DETAIL_MIN: u16 = 3;
 
@@ -53,6 +53,10 @@ pub struct SkillRow {
     pub path: String,
     pub description_chars: Option<usize>,
     pub calls: u64,
+    pub tool_calls: u64,
+    pub preloads: u64,
+    pub slash_calls: u64,
+    pub file_reads: u64,
     pub errors: u64,
     pub sessions: u64,
     pub top_caller: String,
@@ -97,6 +101,10 @@ pub fn skill_rows(
         .map(|stat| SkillRow {
             name: stat.skill.clone(),
             calls: stat.calls,
+            tool_calls: stat.tool_calls,
+            preloads: stat.preloads,
+            slash_calls: stat.slash_calls,
+            file_reads: stat.file_reads,
             errors: stat.errors,
             sessions: stat.sessions,
             top_caller: stat
@@ -343,7 +351,7 @@ fn skill_cells(lang: Lang, row: &SkillRow) -> Vec<TableCell> {
 }
 
 // 4. 스킬 상세 ----------------------------------------------------------------
-// 호출·점유·처음과 마지막 호출·설치 위치·설명 길이·OTel 비용, 이어서 호출 에이전트와 최근 호출 구역
+// 호출·호출 구성·점유·처음과 마지막 호출·설치 위치·설명 길이·OTel 비용, 이어서 호출 에이전트와 최근 호출 구역
 fn build_skill_detail(
     lang: Lang,
     row: Option<&SkillRow>,
@@ -372,7 +380,17 @@ fn build_skill_detail(
                 &count(row.calls),
                 &count(row.errors),
                 &count(row.sessions),
-                percent(row.errors as f64, row.calls as f64),
+                percent(row.errors as f64, row.tool_calls as f64),
+            ),
+        ));
+        lines.push(pair_line(
+            i18n::text(lang, Msg::SkillCallSources),
+            format!(
+                "{} / {} / {} / {}",
+                count(row.tool_calls),
+                count(row.preloads),
+                count(row.slash_calls),
+                count(row.file_reads)
             ),
         ));
         lines.push(pair_line(
@@ -429,13 +447,14 @@ fn build_skill_detail(
     };
     lines.push(pair_line(i18n::text(lang, Msg::SkillCostOtel), cost));
 
-    // 4. 호출당 OTel 비용·출력 (OTel 지표가 없거나 호출이 없으면 흐린 -)
+    // 4. 호출당 OTel 비용·출력 (비용이 붙는 도구·슬래시 호출로만 나눔, 지표나 그런 호출이 없으면 흐린 -)
+    let billed_calls = row.tool_calls + row.slash_calls;
     let per_call_label = i18n::text(lang, Msg::SkillPerCall);
     match (row.cost_usd, row.output_tokens) {
-        (Some(cost), Some(output)) if row.calls > 0 => {
+        (Some(cost), Some(output)) if billed_calls > 0 => {
             lines.push(pair_line(
                 per_call_label,
-                per_request(cost, output, row.calls),
+                per_request(cost, output, billed_calls),
             ));
         }
         _ => lines.push(Line::from(vec![
@@ -679,10 +698,10 @@ mod tests {
         }
     }
 
-    // 기본 격자: 표 위, 상세 아래로 본문을 빈틈없이 나눔 (예전 두 카드 분할과 같은 높이)
+    // 기본 격자: 표 위, 상세 아래로 본문을 빈틈없이 나눔
     #[test]
     fn default_grid_keeps_table_over_detail_heights_at_the_size_matrix() {
-        let heights = [(5, 7), (9, 17), (19, 17)];
+        let heights = [(5, 7), (8, 18), (18, 18)];
         for lang in BOTH {
             for ((width, height), (table_h, detail_h)) in SIZES.into_iter().zip(heights) {
                 let case = format!("{lang:?} {width}x{height}");
@@ -825,6 +844,65 @@ mod tests {
     }
 
     #[test]
+    fn call_sources_line_follows_the_call_line_and_preload_only_skills_rank_by_total() {
+        for lang in BOTH {
+            // 1. 자동 로드만 있는 스킬
+            let mut state = skills_state(lang);
+            if let Panel::Ready(stats) = &mut state.snapshot.skills {
+                stats.push(SkillStatsRow {
+                    skill: "core-agent".to_string(),
+                    calls: 1063,
+                    preloads: 1063,
+                    sessions: 5,
+                    ..SkillStatsRow::default()
+                });
+            }
+            let mut rows = skill_rows(&state.snapshot, &state.inventory).unwrap();
+            sort_rows(
+                &mut rows,
+                state.card_sorts[CardId::SkillTable as usize],
+                compare_skill_row,
+            );
+            let ranked: Vec<(&str, u64)> = rows
+                .iter()
+                .take(3)
+                .map(|row| (row.name.as_str(), row.calls))
+                .collect();
+            assert_eq!(
+                ranked,
+                [
+                    ("core-agent", 1063),
+                    ("frontend-tui", 6),
+                    ("core-response", 3)
+                ]
+            );
+
+            // 2. 호출 줄 바로 아래 구성 줄
+            let call_label = i18n::text(lang, Msg::SkillCalls);
+            let source_label = i18n::text(lang, Msg::SkillCallSources);
+            for (row, sources) in rows.iter().zip(["0 / 1,063 / 0 / 0", "3 / 2 / 1 / 0"]) {
+                let (_, lines) = build_skill_detail(lang, Some(row), 1072, true);
+                let text: Vec<String> = lines.iter().map(line_text).collect();
+                assert!(text[0].starts_with(call_label), "{text:?}");
+                assert!(text[1].starts_with(source_label), "{text:?}");
+                assert!(text[1].ends_with(&format!(" {sources}")), "{text:?}");
+            }
+
+            // 3. 화면 합계·안내 문구·구성 줄
+            let hint = i18n::text(lang, Msg::HintSkillSource);
+            let title = i18n::skill_table_title(lang, Some(3), 3, 1072);
+            for (width, height) in SIZES {
+                let case = format!("{lang:?} {width}x{height}");
+                let text = screen_text(&draw(&mut state, width, height));
+                assert!(text.contains(source_label), "{case}\n{text}");
+                assert!(text.contains("0 / 1,063 / 0 / 0"), "{case}\n{text}");
+                assert_eq!(text.contains(hint), width >= 100, "{case}\n{text}");
+                assert!(width < 100 || text.contains(&title), "{case}\n{text}");
+            }
+        }
+    }
+
+    #[test]
     fn empty_pending_and_unnamed_states_explain_themselves_in_both_languages() {
         for lang in BOTH {
             // 설치·호출 모두 없으면 안내와 다음 단계
@@ -855,6 +933,7 @@ mod tests {
             let mut unnamed = skills_state(lang);
             unnamed.snapshot.skills = Panel::Ready(vec![SkillStatsRow {
                 calls: 2,
+                tool_calls: 2,
                 ..SkillStatsRow::default()
             }]);
             let text = screen_text(&draw(&mut unnamed, 130, 40));
@@ -924,7 +1003,7 @@ mod tests {
             let text = screen_text(&buffer);
             let label = i18n::text(lang, Msg::SkillPerCall);
             assert!(text.contains(label), "{lang:?}\n{text}");
-            assert!(text.contains("$0.2083 / 1.5K"), "{lang:?}\n{text}");
+            assert!(text.contains("$0.3125 / 2.2K"), "{lang:?}\n{text}");
         }
     }
 
@@ -945,7 +1024,7 @@ mod tests {
             let cost_at = text.iter().position(|line| line.starts_with(cost_label));
             let per_call_at = text.iter().position(|line| line.starts_with(label));
             assert_eq!(per_call_at, cost_at.map(|at| at + 1), "{text:?}");
-            assert!(text[per_call_at.unwrap()].ends_with("$0.2083 / 1.5K"));
+            assert!(text[per_call_at.unwrap()].ends_with("$0.3125 / 2.2K"));
 
             // OTel 없는 스킬, OTel 은 있으나 호출이 없는 스킬
             for row in [&rows[2], &rows[3]] {

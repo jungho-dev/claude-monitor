@@ -18,7 +18,7 @@
     - One binary with a bundled SQLite (WAL); no Node, Python, or database server.
     - Four localhost ports (`127.0.0.1` only): admin `47330`, OTLP `47331`, gateway `47332` (on by default), hooks `47333`.
     - Fail-closed hook chain: when the guard cannot answer, the call is denied.
-    - Hot paths (hook chain, intake, indexing, dashboard) spawn no child process; the only spawn is the one-time detached `serve` launch when the exe runs with no command.
+    - Hot paths (hook chain, intake, indexing, dashboard) spawn no child process; the only spawns are the one-time detached `serve` launch when the exe runs with no command and one small heartbeat child of `serve` while `power.keep_awake` is on.
 5. **Documents**
     - Korean version: [README-ko.md](README-ko.md)
     - Source tree, runtime layout, data flow, merge rules, and security boundaries: [ARCHITECTURE.md](ARCHITECTURE.md)
@@ -252,7 +252,7 @@ cargo uninstall claude-monitor
     - Settings: hooks, MCP servers, agents, and diagnostics read from `settings.json` and `.claude.json`.
     - Report: today's or this week's report built live, or a stored past report (see Reports).
     - Projects: usage per project and git branch, and an attribution table of cost by skill, MCP server, plugin, agent, or model (needs the OTLP metrics).
-    - Skills: one table merging the installed skills, the `Skill` tool calls, and the OTel cost by name.
+    - Skills: one table merging the installed skills, the skill calls, and the OTel cost by name; the call count adds `Skill` tool calls, skills preloaded into subagents, `/name` slash calls, and `SKILL.md` reads that start at the top of the file, and the detail card shows each of the four.
     - There is no gateway tab; gateway timing is available through `GET /api/gateway` and in the daily report, and the overview shows the gateway port as a status dot.
 2. **Keys**
     - `1`-`9`, `Tab`, `Shift-Tab`: switch tab
@@ -333,7 +333,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs` limits the wait for upstream response headers (`504` on timeout); a streamed body has no deadline after the headers arrive.
     - `hooks.rewrite_notice` (default `true`) adds the `[cm]` rewrite note to the hook's `additionalContext`; `false` keeps only the guard's own context.
     - `report.language` (`"ko"` or `"en"`, default `"en"`) sets the language of the scheduled report text.
-    - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (`ES_SYSTEM_REQUIRED`, never `ES_DISPLAY_REQUIRED`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`; a wall-clock jump larger than `power.gap_threshold_secs` between two monitor ticks is recorded as a standby gap.
+    - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (one power request object with `PowerRequestSystemRequired` and `PowerRequestExecutionRequired`, never `PowerRequestDisplayRequired`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`; a pause larger than `power.gap_threshold_secs` between two beats of the heartbeat child (between two monitor ticks when `power.keep_awake` is off or the child is gone) is recorded as a standby gap.
 
 ```toml
 # data_dir = "C:/Users/<user>/.config/claude-monitor"
@@ -514,8 +514,10 @@ gap_threshold_secs = 60
 7. **Admin reads**
     - `GET` endpoints on the admin port need no token; they return metadata only, behind the Host and Origin checks.
 8. **Standby**
-    - Whether Windows honors the system-required request when a policy turns the screen off on a Modern Standby (S0) machine is unverified; a gap recorded while the request was held is marked `절전 유예 중` in the notice and `serve.log`.
-    - A gap is seen only when the whole process is paused; a network drop without standby is not detected, and a wall-clock step forward of more than `power.gap_threshold_secs` (manual or NTP correction) is recorded as a gap.
+    - On a Modern Standby (S0) machine the system-required request alone does not stop standby after a "Screen Off Request" (Kernel-Power event 506): it was held, and Windows still froze every desktop process. Whether the added execution-required request changes that is unverified; Microsoft documents it for the calling process only.
+    - Windows ends power requests when the user starts sleep (power button, lid close, Start menu) and, on battery, 5 minutes after the sleep timeout; `serve` asks again after each recorded gap.
+    - A gap recorded while the request was held is marked `절전 유예 중` in the notice and `serve.log`, which also logs each start and release of the request.
+    - A gap is seen only when ordinary processes are paused; a network drop without standby is not detected, and a wall-clock step forward of more than `power.gap_threshold_secs` (manual or NTP correction) is recorded as a gap.
 9. **Status line**
     - The official 5-hour and 7-day values reach the database only through the `statusline` command, so without it `status --once` reports unknown and the cache timer card shows its setup note.
 10. **Retention**

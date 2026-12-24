@@ -2,11 +2,11 @@
 //! 기록 파일 한 개의 오프셋 이후 완결 줄을 읽어 적재 묶음으로 변환.
 
 use crate::core::model::{
-    ApiRequestRow, DataSource, HookEventRow, HookOutcome, IngestBatch, SessionRow, ToolCallRow,
-    ToolCompletionRow,
+    ApiRequestRow, DataSource, HookEventRow, HookOutcome, IngestBatch, SessionRow, SkillLoadKind,
+    SkillLoadRow, ToolCallRow, ToolCompletionRow,
 };
 use crate::transcript::files::TranscriptFile;
-use crate::transcript::lines::{TranscriptLine, parse_denial_text};
+use crate::transcript::lines::{SkillMark, TranscriptLine, parse_denial_text};
 use anyhow::Context;
 use chrono::DateTime;
 use serde::Deserialize;
@@ -17,6 +17,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 const BLOB_LINE_PREFIX: &[u8] = b"{\"type\":\"api-request";
 const AGENT_ID_CHARS: usize = 8;
+// 강제 압축이 부풀린 네 값의 합 (모델 창 + 500)
+const FORCED_COMPACT_TOTALS: [i64; 2] = [200_500, 1_000_500];
 
 // 1. 읽기 요청 ----------------------------------------------------------------
 #[derive(Debug)]
@@ -58,6 +60,7 @@ struct ScanState {
     pending_index: HashMap<String, usize>,
     tool_calls: Vec<ToolCallRow>,
     tool_completions: Vec<ToolCompletionRow>,
+    skill_loads: Vec<SkillLoadRow>,
     hook_events: Vec<HookEventRow>,
     tool_names: HashMap<String, String>,
     sessions: HashMap<String, (String, String)>,
@@ -150,6 +153,7 @@ pub fn scan_transcript_file(request: &ScanRequest) -> anyhow::Result<ScanOutput>
     }
     batch.tool_calls = state.tool_calls;
     batch.tool_completions = state.tool_completions;
+    batch.skill_loads = state.skill_loads;
     batch.hook_events = state.hook_events;
     for (session_id, (first_ts, last_ts)) in state.sessions {
         batch.sessions.push(SessionRow {
@@ -194,6 +198,7 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
         (false, _) if line.is_sidechain == Some(true) => "sidechain".to_string(),
         _ => context.agent_label.clone(),
     };
+    let in_subagent = context.is_subagent || line.is_sidechain == Some(true);
     // 프로젝트 = cwd 마지막 폴더명, 에이전트 워크트리(<프로젝트>/.claude/worktrees/<이름>)는 원래 프로젝트로 묶음
     let project = line
         .cwd
@@ -232,6 +237,35 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
         if ts_ms.is_some() {
             state.trigger_ms = ts_ms;
         }
+
+        // 3-1. 스킬 로드 (서브에이전트 자동 로드, 메인의 슬래시 시작)
+        // 슬래시 본문 줄은 도구 호출 id 가 없어 Skill 도구 본문과 구분, 앞의 명령 줄 없이도 판정
+        let mark = message
+            .content
+            .iter()
+            .find(|block| block.r#type.as_deref() == Some("text"))
+            .map(|block| &block.text);
+        let load = match mark {
+            Some(SkillMark::Preload(skill)) if in_subagent => Some((SkillLoadKind::Preload, skill)),
+            Some(SkillMark::Body(skill)) if !in_subagent && line.source_tool_use_id.is_none() => {
+                Some((SkillLoadKind::Slash, skill))
+            }
+            _ => None,
+        };
+        if let (Some((load_kind, skill)), Some(uuid), Some(true)) = (load, &line.uuid, line.is_meta)
+            && !skill.is_empty()
+        {
+            state.skill_loads.push(SkillLoadRow {
+                load_key: format!("{}:{uuid}", load_kind.as_str()),
+                ts: timestamp.clone(),
+                session_id: session_id.clone(),
+                agent: agent.clone(),
+                skill: skill.clone(),
+                kind: load_kind,
+            });
+        }
+
+        // 3-2. 도구 결과
         for block in message.content {
             if block.r#type.as_deref() != Some("tool_result") {
                 continue;
@@ -320,6 +354,23 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
             error_kind: String::new(),
             detail,
         });
+
+        // 4-1. SKILL.md 전체 읽기 (줄 범위 읽기 도구는 제외)
+        let is_file_read = tool_name == "Read"
+            || (tool_name.starts_with("mcp__") && tool_name.ends_with("__file-read"));
+        let Some(input) = block.input.as_ref().filter(|_| is_file_read) else {
+            continue;
+        };
+        for skill in &input.skill_files {
+            state.skill_loads.push(SkillLoadRow {
+                load_key: format!("read:{tool_use_id}:{skill}"),
+                ts: timestamp.clone(),
+                session_id: session_id.clone(),
+                agent: agent.clone(),
+                skill: skill.clone(),
+                kind: SkillLoadKind::Read,
+            });
+        }
     }
 
     // 5. 모델 요청 (message.id 중복 시 마지막 사용량 유지)
@@ -358,6 +409,17 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
     pending.row.output_tokens = usage.output_tokens.unwrap_or(0);
     pending.row.cache_read_tokens = usage.cache_read_input_tokens.unwrap_or(0);
     pending.row.cache_creation_tokens = usage.cache_creation_input_tokens.unwrap_or(0);
+
+    // 강제 압축용 캐시 읽기 제외
+    let usage_total = pending.row.input_tokens
+        + pending.row.output_tokens
+        + pending.row.cache_read_tokens
+        + pending.row.cache_creation_tokens;
+    if in_subagent && FORCED_COMPACT_TOTALS.contains(&usage_total) {
+        pending.row.cache_read_tokens = 0;
+    }
+
+    // 캐시 쓰기 분리·프로젝트·대기 시간
     let split = usage.cache_creation.unwrap_or_default();
     pending.row.cache_creation_5m_tokens = split.ephemeral_5m_input_tokens.unwrap_or(0);
     pending.row.cache_creation_1h_tokens = split.ephemeral_1h_input_tokens.unwrap_or(0);

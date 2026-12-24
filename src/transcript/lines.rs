@@ -9,6 +9,8 @@ const TEXT_PREFIX_LIMIT: usize = 400;
 const LABEL_LIMIT: usize = 40;
 const SKILL_LABEL_LIMIT: usize = 80;
 const DENIAL_NAME_MARKERS: [&str; 2] = ["(detected: ", "(감지: "];
+const SKILL_FORMAT_MARK: &str = "<skill-format>true</skill-format>";
+const SKILL_DIR_PREFIXES: [&str; 2] = ["Skill directory: ", "Base directory for this skill: "];
 
 // 1. 기록 한 줄 ---------------------------------------------------------------
 #[derive(Debug, Default, Deserialize)]
@@ -19,6 +21,11 @@ pub struct TranscriptLine {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub is_sidechain: Option<bool>,
+    pub uuid: Option<String>,
+    pub is_meta: Option<bool>,
+    // Skill 도구 호출이 만든 본문 줄에만 있음
+    #[serde(rename = "sourceToolUseID")]
+    pub source_tool_use_id: Option<String>,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub message: Option<LineMessage>,
@@ -55,7 +62,7 @@ pub struct LineCacheCreation {
 }
 
 // 4. 내용 블록 ----------------------------------------------------------------
-// 도구 입력은 스킬 이름만 읽고 나머지는 건너뜀, 결과 본문은 앞부분만 보관
+// 도구 입력은 스킬 이름만 읽고 나머지는 건너뜀, 결과 본문은 앞부분만, 글 블록은 스킬 표지만 보관
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LineBlock {
@@ -65,6 +72,7 @@ pub struct LineBlock {
     pub tool_use_id: Option<String>,
     pub is_error: Option<bool>,
     pub content: Option<TextPrefix>,
+    pub text: SkillMark,
     pub input: Option<ToolInputPeek>,
 }
 
@@ -76,6 +84,8 @@ pub struct ToolInputPeek {
     pub subagent_type: String,
     pub model: String,
     pub effort: String,
+    // 처음부터 읽은 SKILL.md 의 스킬 이름 (경로는 버림, 중복 없음)
+    pub skill_files: Vec<String>,
 }
 
 struct ToolInputVisitor;
@@ -94,7 +104,11 @@ impl<'de> Visitor<'de> for ToolInputVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ToolInputPeek, A::Error> {
+        // 1. 식별자와 읽기 대상 (경로, 시작 위치)
         let mut peek = ToolInputPeek::default();
+        let mut targets: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
+        let mut file_path = serde_json::Value::Null;
+        let mut offset = serde_json::Value::Null;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "skill" => peek.skill = input_label(map.next_value::<serde_json::Value>()?),
@@ -103,9 +117,47 @@ impl<'de> Visitor<'de> for ToolInputVisitor {
                 }
                 "model" => peek.model = input_label(map.next_value::<serde_json::Value>()?),
                 "effort" => peek.effort = input_label(map.next_value::<serde_json::Value>()?),
+                "file_path" => file_path = map.next_value()?,
+                "offset" => offset = map.next_value()?,
+                "paths" | "items" => {
+                    let mut listed: serde_json::Value = map.next_value()?;
+                    let entries = listed.as_array_mut().map(std::mem::take);
+                    for mut entry in entries.unwrap_or_default() {
+                        let start = entry.get("offset").cloned().unwrap_or_default();
+                        let path = entry.get_mut("path").map(serde_json::Value::take);
+                        targets.push((path.unwrap_or(entry), start));
+                    }
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
+            }
+        }
+        targets.push((file_path, offset));
+
+        // 2. 처음부터 읽은 <...>/skills/<이름>/SKILL.md 의 이름
+        for (path, start) in &targets {
+            let parts: Vec<&str> = path
+                .as_str()
+                .unwrap_or_default()
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            let [dirs @ .., file_name] = parts.as_slice() else {
+                continue;
+            };
+            let in_skills_dir = dirs
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|dir| dir.eq_ignore_ascii_case("skills"));
+            let from_start = start.is_null() || start.as_i64() == Some(0);
+            if !in_skills_dir || !from_start || !file_name.eq_ignore_ascii_case("SKILL.md") {
+                continue;
+            }
+            let skill = input_label(serde_json::Value::String(skill_dir_name(dirs)));
+            if !skill.is_empty() && !peek.skill_files.contains(&skill) {
+                peek.skill_files.push(skill);
             }
         }
         Ok(peek)
@@ -156,6 +208,62 @@ fn input_label(value: serde_json::Value) -> String {
         name.to_string()
     } else {
         String::new()
+    }
+}
+
+// 스킬 폴더 경로 요소의 스킬 이름: 마지막 폴더명, 플러그인 캐시 아래는 Skill 도구와 같은 <플러그인>:<이름>
+fn skill_dir_name(dirs: &[&str]) -> String {
+    let name = dirs.last().copied().unwrap_or_default();
+    // plugins/cache/<마켓>/<플러그인>/<판>/skills/<이름>
+    let plugin = dirs
+        .windows(2)
+        .position(|pair| pair == ["plugins", "cache"])
+        .and_then(|at| dirs.get(at + 3));
+    match plugin {
+        Some(plugin) if dirs.iter().rev().nth(1) == Some(&"skills") => format!("{plugin}:{name}"),
+        _ => name.to_string(),
+    }
+}
+
+// 4-2. 스킬 본문 표지 ---------------------------------------------------------
+// 글 블록 앞부분에서 스킬 이름만 뽑고 본문·경로는 버림
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum SkillMark {
+    #[default]
+    Absent,
+    // 서브에이전트 자동 로드 머리
+    Preload(String),
+    // 스킬 폴더 줄로 시작하는 본문
+    Body(String),
+}
+
+impl<'de> Deserialize<'de> for SkillMark {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 1. 자동 로드 머리
+        let head = TextPrefix::deserialize(deserializer)?.0;
+        if head.contains(SKILL_FORMAT_MARK) {
+            let tagged = head
+                .split_once("<command-name>")
+                .and_then(|(_, rest)| rest.split_once("</command-name>"));
+            let name = tagged.map(|(name, _)| name.to_string()).unwrap_or_default();
+            return Ok(Self::Preload(input_label(serde_json::Value::String(name))));
+        }
+
+        // 2. 스킬 폴더 줄 (잘린 줄은 버림)
+        let Some((dir, _)) = SKILL_DIR_PREFIXES
+            .iter()
+            .find_map(|prefix| head.strip_prefix(prefix))
+            .and_then(|rest| rest.split_once('\n'))
+        else {
+            return Ok(Self::Absent);
+        };
+        let dirs: Vec<&str> = dir
+            .trim()
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let name = serde_json::Value::String(skill_dir_name(&dirs));
+        Ok(Self::Body(input_label(name)))
     }
 }
 

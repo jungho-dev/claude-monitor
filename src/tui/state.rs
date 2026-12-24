@@ -223,7 +223,7 @@ pub struct DashboardSnapshot {
     pub minutes: Panel<Vec<MinuteBucket>>,
     pub events: Panel<Vec<LiveEvent>>,
     pub projects: Panel<Vec<ProjectStatsRow>>,
-    // Skill 도구 호출 통계 (설치 목록과의 병합은 화면에서)
+    // 스킬 호출 통계 (설치 목록과의 병합은 화면에서)
     pub skills: Panel<Vec<SkillStatsRow>>,
     // 차원별 귀속 행 (ATTRIBUTION_DIMENSIONS 순서)
     pub attribution: Panel<Vec<(AttributionDimension, Vec<MetricAttributionRow>)>>,

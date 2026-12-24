@@ -8,7 +8,7 @@ use claude_monitor::statuscheck::StatusOnceOptions;
 use claude_monitor::store::Store;
 use claude_monitor::tui::TuiExit;
 use claude_monitor::{
-    hooks, inventory, net, report, serve, statuscheck, statusline, transcript, tui,
+    hooks, inventory, net, power, report, serve, statuscheck, statusline, transcript, tui,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -80,6 +80,9 @@ enum CliCommand {
     },
     /// 설정·포트·훅 등록 진단
     Doctor,
+    /// serve 의 대기 감시 자식 (직접 실행하지 않음)
+    #[command(name = power::BEAT_COMMAND, hide = true)]
+    PowerBeat,
 }
 
 // 2. 진입점 -------------------------------------------------------------------
@@ -87,6 +90,12 @@ fn main() -> ExitCode {
     // 빌드 식별자는 실행 파일이 교체되기 전 기동 시점 값으로 고정
     LazyLock::force(&serve::BUILD_ID);
     let args = CliArgs::parse();
+
+    // 박동 자식은 설정 없이 실행
+    if matches!(args.command, Some(CliCommand::PowerBeat)) {
+        power::run_beat_child();
+        return ExitCode::SUCCESS;
+    }
     let config = match AppConfig::load(args.config.as_deref()) {
         Ok(config) => config,
         Err(err) => {
@@ -189,6 +198,7 @@ fn main() -> ExitCode {
             }
             i32::from(failed)
         }),
+        CliCommand::PowerBeat => Ok(0),
     };
 
     match outcome {

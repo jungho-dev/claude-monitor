@@ -68,8 +68,8 @@ claude-monitor/
 │   ├── transcript/
 │   │   ├── mod.rs : incremental indexer, one-shot run, periodic loop
 │   │   ├── files.rs : recent jsonl discovery under the projects folder
-│   │   ├── scan.rs : read complete lines after an offset, build rows (project folder name, git branch, 5m and 1h cache-creation split)
-│   │   ├── lines.rs : minimal line deserialization (cwd, git branch, cache-creation split), guard denial text reader
+│   │   ├── scan.rs : read complete lines after an offset, build rows (project folder name, git branch, 5m and 1h cache-creation split, skill loads)
+│   │   ├── lines.rs : minimal line deserialization (cwd, git branch, cache-creation split, skill names), guard denial text reader
 │   │   ├── tests.rs : indexer tests on synthetic transcripts
 │   │   └── test_support.rs : temporary folders and test configuration
 │   ├── report/
@@ -86,7 +86,7 @@ claude-monitor/
 │   │   ├── doctor.rs : data directory, ports, relay target, hook registration, allowed URL, telemetry, gateway, projects folder checks
 │   │   └── tests.rs : inventory and doctor tests on fixture Claude homes
 │   ├── power/
-│   │   ├── mod.rs : standby monitor thread, sleep postponement (direct Win32 declaration), gap ledger restored from the store at start (re-reading the stored max id before the next gap when that failed) and saved on a separate thread
+│   │   ├── mod.rs : standby monitor thread, sleep postponement (direct Win32 declaration), heartbeat child and its watch thread, gap ledger restored from the store at start (re-reading the stored max id before the next gap when that failed) and saved on a separate thread
 │   │   └── tests.rs : gap detection, hold and release, gap save and restore tests
 │   └── tui/
 │       ├── mod.rs : terminal setup and restore, redraw-on-change event loop (calls AppState::tick and shortens the wait to the press deadline), state load at start, today follows the clock across midnight, SaveState queues a write on the state writer thread owned by the terminal guard, command dispatch, resize cancels a card move
@@ -116,7 +116,7 @@ claude-monitor/
 │           ├── tables.rs : tools and hooks tabs: table cards (tools: calls, errors, average, maximum, total, error rate, time share; hooks: count, average, total, time saved, share) and detail cards
 │           ├── models.rs : models and agents tabs: stats tables (average and total wait, estimated cost, last seen; tokens per request on the model table), detail cards, cache-break candidates, cache timer card
 │           ├── projects.rs : projects tab: project and branch usage table (total wait, tokens per request), detail card, cost attribution table by skill, MCP server, plugin, agent, or model
-│           ├── skills.rs : skills tab: skill table that merges the installed list, Skill tool calls, and OTel cost by name, and a detail card
+│           ├── skills.rs : skills tab: skill table that merges the installed list, skill calls (tool, auto-load, slash, file read), and OTel cost by name, and a detail card with the call breakdown
 │           ├── settings.rs : hook, MCP, agent, and doctor table cards with their auxiliary lines
 │           ├── report.rs : daily and weekly report viewer
 │           └── render_matrix.rs : buffer render checks (test only): every tab in both languages at 60x16, 100x30, and 130x40, exact cells, hit areas, source rule scans
@@ -155,7 +155,8 @@ claude-monitor/
     - It runs one task each for admin, OTLP, hooks (when `hooks.enabled`), the transcript indexer (when `indexer.enabled`), and the report scheduler (when `report.enabled`).
     - The gateway runs on a dedicated OS thread, `cm-gateway`, with its own multi-thread runtime of 2 workers; the gateway is on by default and is skipped only when `gateway.enabled = false`.
     - The split keeps long streaming relays apart from hook and indexing load.
-    - With `power.enabled` (the default), a plain OS thread `cm-power` ticks every 5 seconds; `SetThreadExecutionState` binds the sleep postponement to the calling thread, so this one thread both sets and clears it.
+    - With `power.enabled` (the default), a plain OS thread `cm-power` ticks every 5 seconds; this one thread owns the power request object, so it both sets and clears it.
+    - With `power.keep_awake`, a `cm-power-beat` thread starts the hidden `power-beat` command of the same exe and stamps each 5-second beat; the child holds no power request, so it freezes together with the agents even if Windows keeps `serve` running.
     - At start the thread loads the stored standby gaps back into the ledger, and each new gap is written to `standby_gaps` by a short-lived `cm-power-save` thread, so database contention never delays a tick.
     - When that restore fails, the ledger keeps counting from 1, so the first gap save re-reads the stored max id before it records the next gap, and ids never overlap the stored rows.
     - After the servers start, a plain OS thread `cm-query-index` builds the missing query indexes over its own database connection and ends (see Data Store, Migration).
@@ -242,7 +243,8 @@ flowchart LR
 4. **Hook path**
     - Claude Code posts the PreToolUse payload to `/hook/pretool-chain`; the next diagram shows the decision.
 5. **Standby path**
-    - Each tick compares the wall clock with the previous tick; a jump over `power.gap_threshold_secs` is a gap, because the whole process was paused by Modern Standby or sleep.
+    - Each tick compares the last beat time with the one before; a jump over `power.gap_threshold_secs` is a gap, because Modern Standby or sleep paused ordinary processes. Without a beat child the wall clock of the tick takes its place.
+    - Windows may end the request on standby entry, so a gap drops it and the same tick asks again while work goes on.
     - The activity mark is the sum of the gateway request and hook call counters; a changed mark or an open gateway stream keeps the postponement for `power.awake_grace_secs`.
     - Each gap stores `active`, whether the previous tick was within `power.awake_grace_secs` of activity; a step backward of the wall clock counts as no activity.
     - A drop guard on the `cm-power` thread clears the hold flag and sends a warn notice when the thread ends.
@@ -378,7 +380,7 @@ sequenceDiagram
 5. **Settings, projects, skills, report tabs**
     - Settings: hooks, MCP servers, agents, and diagnostics as table cards with the same header sort and draggable columns; the allow list, load warnings, and the skill and env summary continue below the table rows as auxiliary lines, and a diagnostic's fix hint stays in its message cell.
     - Projects: a project and branch table (requests, sessions, tokens, cache writes, estimated cost, last seen, wait, tokens per request) with a detail card, and an attribution table of cost by skill, MCP server, plugin, agent, or model; `d` cycles the dimension and the choice is saved in the state file; the table needs the OTLP metrics.
-    - Skills: one table that merges the installed skills, the `Skill` tool calls, and the OTel cost by name (Skill, Inst, Calls, Errors, Sess, Caller, Cost, Desc, Last, In, Out) with a detail card; the Cost, In, and Out cells show `-` for a skill without OTel data.
+    - Skills: one table that merges the installed skills, the skill calls, and the OTel cost by name (Skill, Inst, Calls, Errors, Sess, Caller, Cost, Desc, Last, In, Out) with a detail card; Calls is the sum of `Skill` tool calls (`tool_calls`) and the auto-load, slash, and file-read rows of `skill_loads`, the detail card lists the four counts under the call line, and Errors counts tool calls only; the Cost, In, and Out cells show `-` for a skill without OTel data.
     - Report: shows box tables verbatim and converts legacy pipe-table reports to box tables; it opens on today's report, built live, and `v` toggles the weekly view, which opens on the current week, also built live, with `Left` and `Right` moving by one week (not past the current week).
     - The report tab follows the display language: the live report is built in that language, `L` reloads it, and `g` stores the generated report in that language; a stored report of a past day or week keeps its language until generated again.
     - The dashboard's today follows the clock across midnight: a report view that showed today or this week moves to the new day or week and is built live there, while a past day or week stays.
@@ -435,6 +437,8 @@ sequenceDiagram
 2. **Tables**
     - `api_requests`: one model request; unique `request_key`; source, model, agent, session, four token counters, `cache_creation_5m_tokens`, `cache_creation_1h_tokens`, `duration_ms`, `first_byte_ms`, `first_token_ms`, `status`, `git_branch`, `project` (a folder name only); indexed by `ts`, by session, agent, and `ts`, and by source and `ts`.
     - `tool_calls`: one tool call; unique `tool_use_id`; tool name, duration, error flag and kind, and `detail` (the Skill name of a `Skill` call, or `<subagent_type>|<model>|<effort>` of an `Agent` call with `-` for an omitted model or effort; an empty `detail` is filled by a later transcript read of the same `tool_use_id`); indexed by `ts` and by tool name and `ts`.
+    - `skill_loads`: one skill load outside the `Skill` tool, read from the transcripts; unique `load_key`; session, agent, skill name, and `kind`: `preload` (a skill loaded into a subagent at its start), `slash` (a skill the user started with `/name`), or `read` (a file read of `skills/<name>/SKILL.md` from the start of the file, one row per skill; a failed read is removed); indexed by `ts`.
+    - `index_backfill_pending`, `index_reread_agent_detail`, `index_reread_skill_loads`: one-row markers for a pending full re-read (see Migration).
     - `hook_events`: one hook verdict; unique `event_key`; route, guard label, outcome, detail, duration, `saved_ms`; indexed by `ts`, by session and `ts`, and by outcome and `ts`.
     - `sessions`: one session; first and last timestamp and the project folder name.
     - `index_cursors`: one transcript file; size, modified time, read offset, and resume state.
@@ -449,7 +453,8 @@ sequenceDiagram
     - When it added a column it also deletes every `index_cursors` row, so the next indexer run re-reads the backfill window and fills the new columns; a second open adds nothing and keeps the cursors.
     - The same step leaves an `index_backfill_pending` marker: the next indexer run of the new binary clears the cursors once more and removes the marker.
     - `PRAGMA user_version` 4: an older database with OTLP-first or masked-name tool rows, or `Agent` rows with an empty `detail`, gets an `index_reread_agent_detail` marker once; older binaries ignore that table, so they cannot consume it.
-    - While that marker exists, the next indexer run of the new binary re-reads the whole backfill window without trusting the saved cursors (it does not delete them, so a concurrently running older indexer cannot make it skip files), then deletes the marker even when some transcript files are gone; a failed run keeps the marker for the next run, and a transcript root that exists but cannot be listed fails the run instead of reading as empty.
+    - A database that was indexed before it had a `skill_loads` table gets an `index_reread_skill_loads` marker in the transaction that creates the table, so the marker is planted once and the skill loads of the backfill window are filled in.
+    - While either re-read marker exists, the next indexer run of the new binary re-reads the whole backfill window without trusting the saved cursors (it does not delete them, so a concurrently running older indexer cannot make it skip files), then deletes both markers even when some transcript files are gone; a failed run keeps them for the next run, and a transcript root that exists but cannot be listed fails the run instead of reading as empty.
     - `Agent` rows older than `indexer.backfill_days`, or whose transcript files are gone, keep an empty `detail`.
     - The three query indexes (`api_requests` source and `ts`, `tool_calls` tool name and `ts`, `hook_events` outcome and `ts`) are built only by `serve` and the `index` command through `Store::build_query_indexes`, never by the dashboard or `report`; `index` builds them before it indexes.
     - `serve` builds them after its servers start, on the OS thread `cm-query-index` with its own connection, so `/health` readiness and the hooks port never wait for the build; while one index is created, a store write from a hook or the indexer waits up to its 5-second busy timeout.
@@ -469,6 +474,7 @@ sequenceDiagram
 1. **Keys**
     - `api_requests.request_key`: transcript uses the message id, OTLP uses `otlp:<request_id>` (or `client_request_id`, or session, time, and sequence), and the gateway uses `gw:<millis>:<counter>`.
     - `tool_calls.tool_use_id`: shared by the transcript and OTLP.
+    - `skill_loads.load_key`: `preload:<uuid>` and `slash:<uuid>` from the uuid of the transcript line, and `read:<tool_use_id>:<skill>`; a line that a resumed or forked session copies keeps its uuid, so it is stored once.
     - `hook_events.event_key`: `hook-<millis>-<pid>-<seq>` from the hook server, `transcript:<tool_use_id>:deny` from the transcript, and `otlp:<session>:<sequence or time>:<hook name>` from OTLP.
     - `otel_events.event_key`: `otlp:<session>:<agent>:<sequence or time>:<event name>`, with `:<tool_use_id>` added for a tool decision.
 2. **Same key, same source**
@@ -478,6 +484,7 @@ sequenceDiagram
     - A tool completion fills `duration_ms` only while it is empty, from the gap between the start and the completion timestamps.
 3. **Request totals**
     - Request counts, token totals, model wait, model and agent usage, cache breaks, and per-minute trends read only `source = 'transcript'` rows, so an OTLP or gateway row for the same request never counts twice.
+    - A subagent transcript row whose input, output, cache-read, and cache-write tokens add up to exactly 200,500 or 1,000,500 (model window + 500) is the record the side panel's forced compaction inflates: its cache read is stored as 0 and the other values stay; a main row with the same sum counts in full.
     - Gateway timing reads only `source = 'gateway'` rows, and the report prints the row count per source.
 4. **Hook denials**
     - A denial is seen twice: once as the denied tool result in the transcript and once at the hook server.
@@ -531,9 +538,10 @@ sequenceDiagram
 8. **Child processes**
     - `serve::ensure_background_serve` spawns the same exe as `serve`, detached, once per no-command or `start` launch when the admin port does not answer.
     - `statusline --wrap` spawns the one command the user passes after `--` and feeds it the same stdin; `build.rs` spawns build tools at build time.
+    - `serve` keeps one `power-beat` child of the same exe while `power.keep_awake` is on; it ends when its output pipe breaks, at most 5 seconds after `serve`.
     - The hook chain, intake, indexing, and dashboard paths spawn nothing.
 9. **OS power request**
-    - The standby monitor's only OS import is `kernel32!SetThreadExecutionState`, called with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` or `ES_CONTINUOUS`; `ES_DISPLAY_REQUIRED` is never set, so the screen-off and lock policy keeps working.
+    - The standby monitor imports `PowerCreateRequest`, `PowerSetRequest`, `PowerClearRequest`, and `CloseHandle` from `kernel32` and sets `PowerRequestSystemRequired` and `PowerRequestExecutionRequired`; `PowerRequestDisplayRequired` is never set, so the screen-off and lock policy keeps working.
     - The dashboard declares its own window and console-font calls in `tui/win_ctrl.rs` (`user32`, `kernel32`); they touch only the terminal window that runs the dashboard.
 10. **Privacy filters**
     - The statusline command picks fields by fixed path; `transcript_path`, `cwd`, workspace, session name, PR, and worktree values are never read, posted, or stored.

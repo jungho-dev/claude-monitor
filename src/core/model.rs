@@ -105,6 +105,39 @@ pub struct ToolCompletionRow {
     pub error_kind: String,
 }
 
+// 5-1. 스킬 로드 종류 ---------------------------------------------------------
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillLoadKind {
+    #[default]
+    Preload,
+    Slash,
+    Read,
+}
+
+impl SkillLoadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preload => "preload",
+            Self::Slash => "slash",
+            Self::Read => "read",
+        }
+    }
+}
+
+// 5-2. 스킬 로드 행 -----------------------------------------------------------
+// Skill 도구 호출 밖의 스킬 로드 (이름만, 본문·경로 금지)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkillLoadRow {
+    // preload:<uuid>, slash:<uuid>, read:<tool_use_id>:<스킬>
+    pub load_key: String,
+    pub ts: String,
+    pub session_id: String,
+    pub agent: String,
+    pub skill: String,
+    pub kind: SkillLoadKind,
+}
+
 // 6. 훅 이벤트 행 -------------------------------------------------------------
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HookEventRow {
@@ -164,6 +197,7 @@ pub struct IngestBatch {
     pub api_requests: Vec<ApiRequestRow>,
     pub tool_calls: Vec<ToolCallRow>,
     pub tool_completions: Vec<ToolCompletionRow>,
+    pub skill_loads: Vec<SkillLoadRow>,
     pub hook_events: Vec<HookEventRow>,
     pub otel_events: Vec<OtelEventRow>,
     pub sessions: Vec<SessionRow>,
@@ -175,6 +209,8 @@ pub struct IngestCounts {
     pub api_requests: u64,
     pub tool_calls: u64,
     pub tool_completions: u64,
+    #[serde(default)]
+    pub skill_loads: u64,
     pub hook_events: u64,
     pub otel_events: u64,
     pub sessions: u64,

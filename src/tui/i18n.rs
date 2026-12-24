@@ -415,11 +415,12 @@ define_messages! {
     TitleSkillsPending => ("Skills", "스킬"),
     TitleSkillDetail => ("Skill detail", "스킬 상세"),
     NoSkillSelected => ("No skill selected", "선택한 스킬 없음"),
-    HintSkillSource => ("Skill tool calls", "Skill 도구 호출 기준"),
+    HintSkillSource => ("tool + auto-load + slash + read", "도구·자동 로드·슬래시·읽기 합계"),
     SkillsEmpty => ("No skills installed or called", "설치·호출된 스킬 없음"),
     SkillsEmptyHint => ("Add skills under ~/.claude/skills or call one", "~/.claude/skills 에 추가하거나 호출하면 표시"),
     SkillUnnamed => ("(name not recorded)", "(이름 미기록)"),
     SkillCalls => ("Calls / errors / sess", "호출 / 오류 / 세션"),
+    SkillCallSources => ("Tool/auto/slash/read", "도구/자동/슬래시/읽기"),
     SkillShare => ("Share of skill calls", "스킬 호출 점유"),
     SkillFirstLast => ("First / last call", "처음 / 마지막 호출"),
     SkillInstalled => ("Installed at", "설치 위치"),
@@ -1001,8 +1002,8 @@ pub fn skill_calls_value(
     rate: f64,
 ) -> String {
     match lang {
-        Lang::En => format!("{calls} / {errors} / {sessions}  (error {rate:.1}%)"),
-        Lang::Ko => format!("{calls} / {errors} / {sessions}  (오류율 {rate:.1}%)"),
+        Lang::En => format!("{calls} / {errors} / {sessions}  (tool error {rate:.1}%)"),
+        Lang::Ko => format!("{calls} / {errors} / {sessions}  (도구 오류율 {rate:.1}%)"),
     }
 }
 
@@ -1347,6 +1348,7 @@ mod tests {
             Msg::DetailPerSession,
             Msg::DetailConfigured,
             Msg::SkillCalls,
+            Msg::SkillCallSources,
             Msg::SkillShare,
             Msg::SkillFirstLast,
             Msg::SkillInstalled,
