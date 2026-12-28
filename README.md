@@ -331,6 +331,7 @@ cargo uninstall claude-monitor
 3. **Keys and defaults**
     - `gateway.enabled` defaults to `true`; `false` leaves port `47332` untouched.
     - `gateway.upstream_timeout_secs` limits the wait for upstream response headers (`504` on timeout); a streamed body has no deadline after the headers arrive.
+    - `gateway.cache_breakpoint` (default `false`) adds one `cache_control` breakpoint after the `CLAUDE.md` block of a subagent request, so a new agent of the same type can read that block from the prompt cache; `POST /api/breakpoint` changes it without a restart.
     - `hooks.rewrite_notice` (default `true`) adds the `[cm]` rewrite note to the hook's `additionalContext`; `false` keeps only the guard's own context.
     - `report.language` (`"ko"` or `"en"`, default `"en"`) sets the language of the scheduled report text.
     - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (one power request object with `PowerRequestSystemRequired` and `PowerRequestExecutionRequired`, never `PowerRequestDisplayRequired`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`; a pause larger than `power.gap_threshold_secs` between two beats of the heartbeat child (between two monitor ticks when `power.keep_awake` is off or the child is gone) is recorded as a standby gap.
@@ -349,6 +350,7 @@ hooks = 47333
 enabled = true
 upstream = "https://api.anthropic.com"
 upstream_timeout_secs = 900
+cache_breakpoint = false
 
 [hooks]
 enabled = true
@@ -426,8 +428,10 @@ gap_threshold_secs = 60
     - `GET /api/report?date=YYYY-MM-DD` or `?week=YYYY-Www` returns the stored report as Markdown (`400` without a valid date or week, or with both; `404` when none is stored).
     - `GET /api/events` is a Server-Sent Events stream of live events, with a `: ping` comment every 15 seconds.
     - `GET /api/power` returns `enabled`, `keep_awake`, `holding`, and the last 32 standby gaps (`id`, `start_ms`, `end_ms`, `active`).
+    - `GET /api/breakpoint` returns the cache breakpoint `scope` (`off`, `all`, or a session id) and the counts since the start: `marked`, `skipped` (with the newest reason in `last_skip`), and `rejected`.
 3. **Admin 47330 (POST, token required)**
     - `POST /api/reindex` runs the transcript indexer once.
+    - `POST /api/breakpoint?scope=off`, `scope=all`, or `scope=<session id>` sets where the gateway adds the cache breakpoint; it lasts until `serve` ends, then `gateway.cache_breakpoint` applies again.
     - `POST /api/report?date=YYYY-MM-DD` or `?week=YYYY-Www` generates and stores a daily or weekly report (default: yesterday's daily); `lang=ko` or `lang=en` overrides `[report] language` for that request (another value returns `400`).
     - Every `POST` needs the token in the header `x-cm-token`; a missing or wrong token returns `401`.
     - The token is 32 random bytes from the OS, written as hex to `admin.token` in the data directory, and regenerated on every `serve` start.
@@ -441,6 +445,9 @@ gap_threshold_secs = 60
     - It measures first byte, first token, total time, status, and token usage (with the 5-minute and 1-hour cache write split) for `POST /v1/messages`; every other path is relayed untracked.
     - Request headers, including credentials, go to the upstream unchanged except hop-by-hop headers and `host`; none are stored.
     - The response streams through without buffering; an upstream connection error returns `502`, and response headers that miss `gateway.upstream_timeout_secs` return `504`.
+    - With the cache breakpoint on, only a `POST /v1/messages` with an agent id changes: the breakpoint of the system prompt is copied to the end of the first message block, and any doubt (no free breakpoint of the four, another body shape, a compressed body) forwards the body byte for byte.
+    - When the API answers a marked request with `400`, the original body is sent once more; if that one succeeds, the switch turns itself off and a warn notice is sent.
+    - A warn notice reports a session whose median wait from the end of a response stream to the first tool decision passes 300 ms over its last 30 tool turns, at most once an hour per session; it needs the OTLP logs, and waits for a person's approval do not count.
     - It stores the `anthropic-ratelimit-*` and `retry-after` response headers, and a `429` even without them, as rate limit snapshots.
     - Behind a corporate proxy, `serve` reads `HTTPS_PROXY` (or `https_proxy`) and `NO_PROXY` (or `no_proxy`) once at start; only an `http://` proxy address is supported (see Limitations).
 6. **Hooks 47333**

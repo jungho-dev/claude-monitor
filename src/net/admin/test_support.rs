@@ -6,6 +6,7 @@ use crate::core::config::{
     ReportConfig,
 };
 use crate::core::context::{AppContext, LIVE_CHANNEL_CAPACITY, LiveCounters};
+use crate::net::gateway::BreakpointSwitch;
 use crate::power::PowerState;
 use crate::store::Store;
 use chrono::Utc;
@@ -56,6 +57,7 @@ pub fn build_test_config(label: &str) -> AppConfig {
 pub fn build_test_context(config: AppConfig) -> Arc<AppContext> {
     let store = Store::open_store(&config.data_dir.join(DB_FILE_NAME)).expect("임시 저장소 열기");
     let (live_tx, _) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
+    let breakpoint = BreakpointSwitch::new(config.gateway.cache_breakpoint);
     Arc::new(AppContext {
         config,
         store,
@@ -64,6 +66,7 @@ pub fn build_test_context(config: AppConfig) -> Arc<AppContext> {
         started_at: Utc::now(),
         admin_token: TEST_ADMIN_TOKEN.to_string(),
         power: PowerState::default(),
+        breakpoint,
     })
 }
 

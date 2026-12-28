@@ -3,6 +3,7 @@
 
 use crate::core::config::AppConfig;
 use crate::core::model::{CounterSnapshot, LiveEvent};
+use crate::net::gateway::BreakpointSwitch;
 use crate::power::PowerState;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
@@ -37,6 +38,7 @@ pub struct AppContext {
     pub started_at: DateTime<Utc>,
     pub admin_token: String,
     pub power: PowerState,
+    pub breakpoint: BreakpointSwitch,
 }
 
 // 3. 카운터 스냅샷 ------------------------------------------------------------

@@ -52,8 +52,10 @@ claude-monitor/
 │   │       │   └── tests.rs : proxy address, NO_PROXY, and CONNECT negotiation tests
 │   │       ├── tap.rs : response tap, first byte and first token timing, SSE usage parser with the 5m and 1h cache-creation split, rate-limit snapshot write
 │   │       ├── decode.rs : incremental gzip and deflate decoding of the tap copy only
+│   │       ├── breakpoint.rs : cache breakpoint switch (off, one session, all) and the byte splice after the CLAUDE.md block of a subagent request
+│   │       ├── tool_gap.rs : per-session median from stream end to tool decision, warn notice above 300 ms
 │   │       ├── ratelimit.rs : retry-after and anthropic-ratelimit-* response header extraction
-│   │       └── tests.rs : chunk-boundary parsing, tap recording, upstream error, hop-by-hop headers
+│   │       └── tests.rs : chunk-boundary parsing, tap recording, upstream error, hop-by-hop headers, breakpoint relay against a mock upstream
 │   ├── hooks/
 │   │   ├── mod.rs : hook server routes, request limits
 │   │   ├── chain.rs : pretool-chain decision, guard answer synthesis, fail-closed
@@ -259,6 +261,10 @@ flowchart LR
     - An upstream connection error returns `502`; response headers that miss `gateway.upstream_timeout_secs` return `504`, and the streamed body has no deadline.
     - Claude Code's own API traffic passes this path when its `env` sets `ANTHROPIC_BASE_URL=http://127.0.0.1:47332` (plus `ANTHROPIC_DEFAULT_HAIKU_MODEL`).
     - A gzip or deflate response is decoded on a copy used by the tap only; the client always receives the original bytes, and other encodings (br, zstd, several encodings) are not inspected.
+    - The decoder holds the text of a chunk until the next write, so it is flushed until the first token is seen and once more when the body is dropped: the final `message_delta` with the true `output_tokens` arrives in the last chunk together with the gzip trailer; an aborted stream keeps the start value of `message_start`.
+    - The cache breakpoint is a byte splice: borrowed `RawValue` slices give the end of the first content block, the marker text of the last marked system block is inserted before its closing brace, and every other byte and the header set stay (only `Content-Length` changes).
+    - It applies only when the switch covers the session, the request has an agent id, 1 to 3 breakpoints exist, and the first user message opens with a `<system-reminder>` block that names `CLAUDE.md` and is followed by another block; with the switch off no extra parsing runs.
+    - The `tool-gap` task pairs each gateway row with the first automatic `tool_decision` event of the same session and agent; it reads the live event bus only and stores nothing.
     - A tapped response whose headers carry `retry-after` or `anthropic-ratelimit-*` (and any `429`) also stores one `ratelimit_snapshots` row, written with the row once the model is known.
 7. **Statusline path**
     - Claude Code runs the statusLine command `claude-monitor statusline` and passes its JSON on stdin.
@@ -533,6 +539,7 @@ sequenceDiagram
     - The upstream must be an `https` address, verified against the bundled web PKI roots through rustls.
     - The proxy credentials come only from the proxy address in the environment, are held as a Basic token that the debug output redacts, and are never logged.
     - Credentials in request headers are forwarded to the upstream and never stored; response bodies are inspected only for model and usage.
+    - A request body is changed only by the cache breakpoint switch, which is off by default and turned on by the token-protected admin port or `config.toml`.
 7. **Configuration access**
     - The inventory reads `settings.json` and `.claude.json` for hook entries, MCP names, and env key names; env values serve comparisons only and are never printed or stored.
 8. **Child processes**

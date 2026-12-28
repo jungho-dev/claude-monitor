@@ -51,6 +51,8 @@ pub struct GatewayConfig {
     pub enabled: bool,
     pub upstream: String,
     pub upstream_timeout_secs: u64,
+    // 하위 에이전트 공통 지침 끝에 캐시 중단점 추가
+    pub cache_breakpoint: bool,
 }
 
 // 4. 훅 설정 ------------------------------------------------------------------
@@ -163,6 +165,7 @@ impl Default for GatewayConfig {
             enabled: true,
             upstream: "https://api.anthropic.com".to_string(),
             upstream_timeout_secs: 900,
+            cache_breakpoint: false,
         }
     }
 }
@@ -496,6 +499,7 @@ mod tests {
         assert_eq!(parsed.ports.hooks, 47333);
         assert_eq!(parsed.hooks.relay_target, "http://127.0.0.1:47321");
         assert!(parsed.gateway.enabled);
+        assert!(!parsed.gateway.cache_breakpoint);
     }
 
     // 2. 포트 0·중복 거부 -----------------------------------------------------

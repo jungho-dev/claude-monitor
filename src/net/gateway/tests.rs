@@ -1,30 +1,36 @@
 //! net/gateway/tests.rs
 //! 게이트웨이 테스트: SSE 경계 분할 파싱, 계측 본문 기록, 상류 오류 502·시간 초과 504, hop-by-hop 판별.
 
-use super::is_hop_by_hop;
+use super::decode::{EncodingPlan, plan_decoding};
+use super::proxy::{ProxyConnector, read_proxy_settings};
 use super::ratelimit::extract_ratelimit_snapshot;
 use super::run_gateway_server;
 use super::tap::{SseUsageParser, TapBody, start_response_tap};
+use super::{BreakpointScope, GatewayState, is_hop_by_hop, proxy_request};
 use crate::core::context::AppContext;
 use crate::core::model::{ApiRequestRow, DataSource, LiveEvent};
 use crate::net::admin::test_support::{
     build_test_config, build_test_context, pick_free_port, post_raw, wait_until_listening,
 };
-use crate::net::common::{BoxError, ResponseBody};
+use crate::net::common::{BoxError, ResponseBody, json_response, serve_local_listener};
 use crate::transcript::test_support::TempDirGuard;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use http_body_util::BodyExt;
-use hyper::HeaderMap;
-use hyper::body::{Body, Frame};
+use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
+use hyper::{HeaderMap, Request, StatusCode};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use rusqlite::params;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -410,6 +416,14 @@ fn encode_pieces(pieces: &[&str], use_zlib: bool) -> Vec<Bytes> {
     chunks
 }
 
+// 10-1. 트레일러 결합 ---------------------------------------------------------
+fn join_trailer(mut chunks: Vec<Bytes>) -> Vec<Bytes> {
+    let trailer = chunks.pop().expect("트레일러 조각");
+    let last = chunks.pop().expect("마지막 조각");
+    chunks.push(Bytes::from([last, trailer].concat()));
+    chunks
+}
+
 // 11. 계측 본문 통과 ----------------------------------------------------------
 // 조각을 그대로 계측 본문에 흘리고 클라이언트가 받을 바이트 반환
 async fn pass_through_tap(
@@ -484,6 +498,110 @@ async fn gzip_sse_yields_usage_and_keeps_client_bytes() {
     assert!(first_byte.is_some());
     assert!(first_token.is_some());
     assert_eq!(status, Some(200));
+}
+
+// 12-1. 마지막 조각 사용량 판독 -----------------------------------------------
+// - 상류는 message_delta, message_stop, 압축 트레일러를 한 조각으로 보냄
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_output_tokens_are_read_from_the_last_chunk() {
+    let config = build_test_config("gw-last-chunk");
+    let _cleanup = TempDirGuard(config.data_dir.clone());
+    let ctx = build_test_context(config);
+    let start_event = "event: message_start\n\
+        data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":5,\"output_tokens\":28}}}\n\n";
+    let final_events = "event: message_delta\n\
+        data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":5,\"output_tokens\":1578,\"output_tokens_details\":{\"thinking_tokens\":900}}}\n\n\
+        event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let thinking_events = "event: content_block_start\n\
+        data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+        event: content_block_delta\n\
+        data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"c2ln\"}}\n\n";
+    let text_events = "event: content_block_delta\n\
+        data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"안녕\"}}\n\n";
+    let tool_events = "event: content_block_start\n\
+        data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n\
+        event: content_block_delta\n\
+        data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"usage\\\":{\\\"output_tokens\\\":7}}\"}}\n\n";
+
+    for (shape, middle_events) in [
+        ("text", vec![text_events]),
+        ("thinking", vec![thinking_events, text_events]),
+        ("tool", vec![text_events, tool_events]),
+        ("thinking-tool", vec![thinking_events, tool_events]),
+    ] {
+        for (encoding, use_zlib) in [("", false), ("gzip", false), ("deflate", true)] {
+            // 1. 정상 종료 (끝 이벤트와 트레일러가 한 조각)
+            let mut pieces = vec![start_event];
+            pieces.extend(&middle_events);
+            pieces.push(final_events);
+            let chunks = if encoding.is_empty() {
+                pieces
+                    .iter()
+                    .map(|piece| Bytes::from(piece.to_string()))
+                    .collect()
+            } else {
+                join_trailer(encode_pieces(&pieces, use_zlib))
+            };
+            let expected: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+            let key = format!("gw:last:{shape}:{encoding}:");
+            let delivered =
+                pass_through_tap(&ctx, &key, true, "text/event-stream", encoding, chunks).await;
+            assert_eq!(delivered, expected, "{key}");
+            let (_, input, output, _, first_token, _) = wait_for_row(&ctx, &key).await;
+            assert_eq!((input, output), (12, 1578), "{key}");
+            assert!(first_token.is_some(), "{key}");
+
+            // 2. 중단 (끝 이벤트 없음, 마지막 조각이 첫 토큰)
+            let chunks: Vec<Bytes> = if encoding.is_empty() {
+                pieces[..2]
+                    .iter()
+                    .map(|piece| Bytes::from(piece.to_string()))
+                    .collect()
+            } else {
+                let mut encoded = encode_pieces(&pieces[..2], use_zlib);
+                encoded.truncate(2);
+                encoded
+            };
+            let key = format!("gw:abort:{shape}:{encoding}:");
+            pass_through_tap(&ctx, &key, true, "text/event-stream", encoding, chunks).await;
+            let (_, input, output, _, first_token, _) = wait_for_row(&ctx, &key).await;
+            assert_eq!((input, output), (12, 28), "{key}");
+            assert!(first_token.is_some(), "{key}");
+        }
+    }
+}
+
+// 12-2. 임의 분할 해제 --------------------------------------------------------
+#[test]
+fn compressed_stream_decodes_the_same_at_every_split_point() {
+    for (encoding, use_zlib) in [("gzip", false), ("deflate", true)] {
+        let whole: Vec<u8> = encode_pieces(&[SSE_SAMPLE], use_zlib).concat();
+        for split in 0..=whole.len() {
+            let EncodingPlan::Decode(mut decoder) = plan_decoding(encoding) else {
+                panic!("{encoding} 해제기 없음");
+            };
+            let mut decoded = decoder.decode_chunk(&whole[..split]);
+            decoded.extend(decoder.decode_chunk(&whole[split..]));
+            decoded.extend(decoder.flush_pending());
+            assert!(
+                decoded == SSE_SAMPLE.as_bytes(),
+                "{encoding} 분할 {split}: {}바이트",
+                decoded.len()
+            );
+        }
+
+        // 손상 구간 이전까지는 판독
+        let mut pieces = encode_pieces(&[SSE_SAMPLE, SSE_SAMPLE], use_zlib);
+        pieces[1] = Bytes::from_static(&[0xff; 64]);
+        let EncodingPlan::Decode(mut decoder) = plan_decoding(encoding) else {
+            panic!("{encoding} 해제기 없음");
+        };
+        let mut decoded = decoder.decode_chunk(&pieces[0]);
+        decoded.extend(decoder.decode_chunk(&pieces[1]));
+        assert!(decoded == SSE_SAMPLE.as_bytes(), "{encoding} 손상 앞");
+        assert!(decoder.decode_chunk(&pieces[0]).is_empty(), "{encoding}");
+        assert!(decoder.flush_pending().is_empty(), "{encoding}");
+    }
 }
 
 // 13. 압축 JSON 사용량 판독 (인코딩별) ----------------------------------------
@@ -619,4 +737,215 @@ async fn tap_records_ratelimit_snapshots() {
         .expect("200 행");
     assert_eq!(ok.requests_remaining, Some(10));
     assert_eq!(ok.requests_reset.as_deref(), Some("2026-11-19T00:01:00Z"));
+}
+
+// 15. 가짜 상류 ---------------------------------------------------------------
+const AGENT_BODY: &str = r##"{"model":"claude-test","messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>\nContents of C:\\Users\\u\\.claude\\CLAUDE.md:\n\n# 규칙\n</system-reminder>\n"},{"type":"text","text":"brief"}]},{"role":"system","content":[{"type":"text","text":"tail","cache_control":{"type":"ephemeral"}}]}],"system":[{"type":"text","text":"You are an agent.","cache_control":{"type":"ephemeral"}},{"type":"text","text":"# Worker","cache_control":{"type":"ephemeral"}}],"tools":[],"max_tokens":100,"stream":false}"##;
+const TRIAL_SESSION: &str = "4f18dfc4-9521-41bb-a80b-815314cf319f";
+
+type SeenRequests = Arc<Mutex<Vec<(HeaderMap, Bytes)>>>;
+
+struct MockGateway {
+    port: u16,
+    ctx: Arc<AppContext>,
+    seen: SeenRequests,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    _cleanup: TempDirGuard,
+}
+
+impl Drop for MockGateway {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+// 15-1. 가짜 상류를 둔 게이트웨이 ---------------------------------------------
+// - 상류는 statuses 를 차례로 응답하고 다 쓰면 200
+async fn start_mock_gateway(label: &str, enabled: bool, statuses: &[u16]) -> MockGateway {
+    // 1. 받은 요청을 보관하는 상류
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("가짜 상류 바인드");
+    let upstream_port = upstream_listener.local_addr().expect("상류 주소").port();
+    let seen: SeenRequests = Arc::default();
+    let answers = Arc::new(Mutex::new(VecDeque::from(statuses.to_vec())));
+    let upstream_seen = Arc::clone(&seen);
+    let upstream_task = tokio::spawn(async move {
+        let _ = serve_local_listener(upstream_listener, move |req: Request<Incoming>| {
+            let seen = Arc::clone(&upstream_seen);
+            let answers = Arc::clone(&answers);
+            async move {
+                let (parts, body) = req.into_parts();
+                let body = body.collect().await.expect("상류 본문").to_bytes();
+                seen.lock().expect("기록").push((parts.headers, body));
+                let status = answers.lock().expect("응답").pop_front().unwrap_or(200);
+                json_response(
+                    StatusCode::from_u16(status).expect("상태 코드"),
+                    &serde_json::json!({"model": "claude-test", "usage": {"input_tokens": 1, "output_tokens": 2}}),
+                )
+            }
+        })
+        .await;
+    });
+
+    // 2. http 상류를 허용한 중계 상태
+    let mut config = build_test_config(label);
+    config.gateway.cache_breakpoint = enabled;
+    let cleanup = TempDirGuard(config.data_dir.clone());
+    let ctx = build_test_context(config);
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut http_connector = HttpConnector::new();
+    http_connector.enforce_http(false);
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(ProxyConnector::new(
+            http_connector,
+            read_proxy_settings(|_| None),
+        ));
+    let state = Arc::new(GatewayState {
+        ctx: Arc::clone(&ctx),
+        client: Client::builder(TokioExecutor::new()).build(connector),
+        upstream_base: format!("http://127.0.0.1:{upstream_port}"),
+        request_counter: AtomicU64::new(0),
+    });
+
+    // 3. 중계 서버
+    let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("게이트웨이 바인드");
+    let port = gateway_listener
+        .local_addr()
+        .expect("게이트웨이 주소")
+        .port();
+    let gateway_task = tokio::spawn(async move {
+        let _ = serve_local_listener(gateway_listener, move |req| {
+            let state = Arc::clone(&state);
+            async move { proxy_request(state, req).await }
+        })
+        .await;
+    });
+    MockGateway {
+        port,
+        ctx,
+        seen,
+        tasks: vec![upstream_task, gateway_task],
+        _cleanup: cleanup,
+    }
+}
+
+// 16. 표시 범위 밖 원문 유지 --------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_outside_the_switch_reach_upstream_byte_for_byte() {
+    let agent = ("x-claude-code-agent-id", "a1");
+    let session = ("x-claude-code-session-id", TRIAL_SESSION);
+    let other = ("x-claude-code-session-id", "sess-other");
+    let gzip = ("content-encoding", "gzip");
+    let messages = "/v1/messages?beta=true";
+    let broken = &AGENT_BODY[..AGENT_BODY.len() - 1];
+    for (scope, path, headers, body) in [
+        ("off", messages, vec![agent, session], AGENT_BODY),
+        ("all", messages, vec![session], AGENT_BODY),
+        (TRIAL_SESSION, messages, vec![agent, other], AGENT_BODY),
+        ("all", messages, vec![agent, session, gzip], AGENT_BODY),
+        ("all", messages, vec![agent, session], broken),
+        (
+            "all",
+            "/v1/messages/count_tokens",
+            vec![agent, session],
+            AGENT_BODY,
+        ),
+    ] {
+        let gateway = start_mock_gateway("gw-same", false, &[]).await;
+        let scope = BreakpointScope::parse(scope).expect("범위");
+        gateway.ctx.breakpoint.set_scope(scope);
+        let (status, _) = post_raw(gateway.port, path, &headers, body.as_bytes()).await;
+        assert_eq!(status, 200);
+        let seen = gateway.seen.lock().expect("기록");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, body.as_bytes(), "{path} {headers:?}");
+        assert_eq!(seen[0].0["content-length"], body.len().to_string().as_str());
+    }
+}
+
+// 17. 표시 범위 안 한 필드 추가 -----------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn covered_agent_request_differs_only_in_the_added_breakpoint() {
+    let gateway = start_mock_gateway("gw-mark", false, &[]).await;
+    let headers = [
+        ("x-claude-code-agent-id", "a1"),
+        ("x-claude-code-session-id", TRIAL_SESSION),
+        ("anthropic-beta", "b1,b2"),
+    ];
+    for scope in ["off", TRIAL_SESSION, "all"] {
+        let scope = BreakpointScope::parse(scope).expect("범위");
+        gateway.ctx.breakpoint.set_scope(scope);
+        let (status, _) = post_raw(
+            gateway.port,
+            "/v1/messages",
+            &headers,
+            AGENT_BODY.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    let seen = gateway.seen.lock().expect("기록").clone();
+    let added = r#","cache_control":{"type":"ephemeral"}"#;
+    let expected = AGENT_BODY.replacen(
+        r#"},{"type":"text","text":"brief"}"#,
+        &format!(r#"{added}}},{{"type":"text","text":"brief"}}"#),
+        1,
+    );
+    assert_eq!(seen[0].1, AGENT_BODY.as_bytes());
+    for (mut marked_headers, marked_body) in seen[1..].iter().cloned() {
+        assert_eq!(marked_body, expected.as_bytes());
+        assert_eq!(
+            marked_headers["content-length"],
+            expected.len().to_string().as_str()
+        );
+        marked_headers.insert("content-length", seen[0].0["content-length"].clone());
+        assert_eq!(marked_headers, seen[0].0);
+    }
+}
+
+// 18. 상류 거부 안전장치 ------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_breakpoint_falls_back_to_the_original_body() {
+    for (statuses, client_status, scope_after) in [
+        (vec![400, 200], 200, "off"),
+        (vec![400, 400], 400, "all"),
+        (vec![400, 529], 529, "all"),
+    ] {
+        let gateway = start_mock_gateway("gw-fuse", true, &statuses).await;
+        let mut live_rx = gateway.ctx.live_tx.subscribe();
+        let headers = [("x-claude-code-agent-id", "a1")];
+        let (status, _) = post_raw(
+            gateway.port,
+            "/v1/messages",
+            &headers,
+            AGENT_BODY.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, client_status, "{statuses:?}");
+        {
+            let seen = gateway.seen.lock().expect("기록");
+            assert_eq!(seen.len(), 2, "{statuses:?}");
+            assert_ne!(seen[0].1, AGENT_BODY.as_bytes());
+            assert_eq!(seen[1].1, AGENT_BODY.as_bytes());
+        }
+        assert_eq!(
+            gateway.ctx.breakpoint.describe_state()["scope"],
+            scope_after,
+            "{statuses:?}"
+        );
+        let mut notices = 0;
+        while let Ok(event) = live_rx.try_recv() {
+            notices += usize::from(matches!(event, LiveEvent::Notice { .. }));
+        }
+        assert_eq!(notices, usize::from(scope_after == "off"), "{statuses:?}");
+    }
 }

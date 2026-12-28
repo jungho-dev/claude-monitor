@@ -5,6 +5,7 @@ use crate::core::config::{AppConfig, DB_FILE_NAME, TOKEN_FILE_NAME};
 use crate::core::context::{AppContext, LIVE_CHANNEL_CAPACITY, LiveCounters};
 use crate::core::model::LiveEvent;
 use crate::hooks::client::blocking_http_request;
+use crate::net::gateway::BreakpointSwitch;
 use crate::power::PowerState;
 use crate::store::Store;
 use crate::{hooks, net, power, report, transcript};
@@ -126,6 +127,7 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
 
     // 5. 공유 상태
     let (live_tx, _) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
+    let breakpoint = BreakpointSwitch::new(config.gateway.cache_breakpoint);
     let ctx = Arc::new(AppContext {
         config,
         store,
@@ -134,6 +136,7 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
         started_at: Utc::now(),
         admin_token,
         power: PowerState::default(),
+        breakpoint,
     });
     if ctx.config.power.enabled
         && let Err(err) = power::spawn_power_monitor(Arc::clone(&ctx))
@@ -194,6 +197,10 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
         if ctx.config.indexer.enabled {
             let indexer = transcript::run_indexer_loop(Arc::clone(&ctx));
             tasks.spawn(async move { ("indexer", indexer.await) });
+        }
+        if ctx.config.gateway.enabled {
+            let gap_watch = net::gateway::run_tool_gap_watch(Arc::clone(&ctx));
+            tasks.spawn(async move { ("tool-gap", gap_watch.await) });
         }
         if ctx.config.report.enabled {
             let scheduler = report::run_report_scheduler(Arc::clone(&ctx));

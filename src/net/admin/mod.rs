@@ -16,6 +16,7 @@ use crate::core::model::{PortStatus, StatusSnapshot};
 use crate::net::common::{
     ResponseBody, full_body, json_response, serve_local_http, serve_local_listener, text_response,
 };
+use crate::net::gateway::BreakpointScope;
 use crate::serve::{BOUND_LISTENER_NAMES, BUILD_ID};
 use crate::{report, transcript};
 use anyhow::Context;
@@ -112,6 +113,10 @@ async fn route_admin_request(
                 "gaps": ctx.power.list_gaps(),
             }),
         ),
+        (Method::GET, "/api/breakpoint") => {
+            json_response(StatusCode::OK, &ctx.breakpoint.describe_state())
+        }
+        (Method::POST, "/api/breakpoint") => respond_breakpoint_scope(&ctx, query.as_deref()),
         (Method::GET, other) if other.starts_with("/api/") => {
             respond_aggregate(ctx, &other["/api/".len()..], query).await
         }
@@ -386,6 +391,20 @@ async fn respond_report_write(
         ),
         Err(failure) => *failure,
     }
+}
+
+// 6-1. 캐시 중단점 범위 변경 --------------------------------------------------
+// scope=off | all | <세션 id>
+fn respond_breakpoint_scope(ctx: &AppContext, query: Option<&str>) -> Response<ResponseBody> {
+    let scope = find_query_param(query, "scope").and_then(|text| BreakpointScope::parse(&text));
+    let Some(scope) = scope else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error": "scope=off, scope=all, scope=<세션 id> 중 하나 필요"}),
+        );
+    };
+    ctx.breakpoint.set_scope(scope);
+    json_response(StatusCode::OK, &ctx.breakpoint.describe_state())
 }
 
 // 7. 재색인 응답 --------------------------------------------------------------

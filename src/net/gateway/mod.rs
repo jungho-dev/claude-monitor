@@ -1,16 +1,21 @@
 //! net/gateway/mod.rs
 //! Anthropic API 투명 중계 서버: 헤더 복사, 상류 호출(HTTPS_PROXY·NO_PROXY 환경변수 적용), 응답 계측 연결.
 
+mod breakpoint;
 mod decode;
 mod proxy;
 mod ratelimit;
 mod tap;
 #[cfg(test)]
 mod tests;
+mod tool_gap;
+
+pub use breakpoint::{BreakpointScope, BreakpointSwitch};
+pub use tool_gap::run_tool_gap_watch;
 
 use crate::core::config::GatewayConfig;
 use crate::core::context::AppContext;
-use crate::core::model::{ApiRequestRow, DataSource};
+use crate::core::model::{ApiRequestRow, DataSource, LiveEvent};
 use crate::net::common::{
     BoxError, ResponseBody, json_response, serve_local_http, serve_local_listener, text_response,
 };
@@ -19,7 +24,8 @@ use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderName};
+use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
@@ -143,16 +149,21 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Resp
         Ok(uri) => uri,
         Err(_) => return text_response(StatusCode::BAD_REQUEST, "bad request target"),
     };
-    let mut upstream_req = Request::new(Full::new(body_bytes));
-    *upstream_req.method_mut() = parts.method.clone();
-    *upstream_req.uri_mut() = target;
-    for (name, value) in parts.headers.iter() {
-        if !is_hop_by_hop(name) {
-            upstream_req
-                .headers_mut()
-                .append(name.clone(), value.clone());
-        }
-    }
+    let marks_body = tracked
+        && agent != "main"
+        && state.ctx.breakpoint.covers_session(&session_id)
+        && !parts.headers.contains_key(CONTENT_ENCODING);
+    let marked_body = marks_body
+        .then(|| state.ctx.breakpoint.mark_body(&body_bytes))
+        .flatten();
+    let original_req = build_upstream_request(&parts, target, body_bytes);
+    let (upstream_req, fallback_req) = match marked_body {
+        Some(marked_body) => (
+            replace_request_body(&original_req, marked_body),
+            Some(original_req),
+        ),
+        None => (original_req, None),
+    };
 
     // 5. 계측 시작 (메시지 요청만)
     let tap = if tracked {
@@ -181,9 +192,20 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Resp
 
     // 6. 상류 호출 (연결 오류는 502, 머리 대기 초과는 504, 기록은 tap 드롭에서)
     let upstream_timeout = Duration::from_secs(state.ctx.config.gateway.upstream_timeout_secs);
-    let upstream_result =
-        tokio::time::timeout(upstream_timeout, state.client.request(upstream_req));
-    let upstream_response = match upstream_result.await {
+    let mut upstream_result =
+        tokio::time::timeout(upstream_timeout, state.client.request(upstream_req)).await;
+
+    // 6-1. 표시한 본문이 거부되면 원문 재전송, 원문이 통과하면 표시 끄기
+    if let Some(fallback_req) = fallback_req
+        && matches!(&upstream_result, Ok(Ok(response)) if response.status() == StatusCode::BAD_REQUEST)
+    {
+        upstream_result =
+            tokio::time::timeout(upstream_timeout, state.client.request(fallback_req)).await;
+        if matches!(&upstream_result, Ok(Ok(response)) if response.status().is_success()) {
+            turn_off_breakpoint(&state.ctx);
+        }
+    }
+    let upstream_response = match upstream_result {
         Ok(Ok(response)) => response,
         Err(_elapsed) => {
             if let Some(mut tap) = tap {
@@ -263,6 +285,47 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Resp
     *response.status_mut() = response_parts.status;
     *response.headers_mut() = response_headers;
     response
+}
+
+// 4-1. 상류 요청 구성 ---------------------------------------------------------
+fn build_upstream_request(parts: &Parts, target: Uri, body: Bytes) -> Request<Full<Bytes>> {
+    let mut upstream_req = Request::new(Full::new(body));
+    *upstream_req.method_mut() = parts.method.clone();
+    *upstream_req.uri_mut() = target;
+    for (name, value) in parts.headers.iter() {
+        if !is_hop_by_hop(name) {
+            upstream_req
+                .headers_mut()
+                .append(name.clone(), value.clone());
+        }
+    }
+    upstream_req
+}
+
+// 4-2. 본문 교체 사본 ---------------------------------------------------------
+// - 머리는 같고 Content-Length 만 새 길이
+fn replace_request_body(original: &Request<Full<Bytes>>, body: Bytes) -> Request<Full<Bytes>> {
+    let body_length = HeaderValue::from(body.len());
+    let mut replaced = Request::new(Full::new(body));
+    *replaced.method_mut() = original.method().clone();
+    *replaced.uri_mut() = original.uri().clone();
+    *replaced.headers_mut() = original.headers().clone();
+    if let Some(length) = replaced.headers_mut().get_mut(CONTENT_LENGTH) {
+        *length = body_length;
+    }
+    replaced
+}
+
+// 4-3. 캐시 중단점 끄기 -------------------------------------------------------
+fn turn_off_breakpoint(ctx: &AppContext) {
+    ctx.breakpoint.turn_off_rejected();
+    let text = "캐시 중단점 거부됨: 원문으로 다시 보내고 표시를 끔".to_string();
+    eprintln!("[cm] {text}");
+    let _ = ctx.live_tx.send(LiveEvent::Notice {
+        ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        level: "warn".to_string(),
+        text,
+    });
 }
 
 // 5. hop-by-hop 헤더 판별 -----------------------------------------------------

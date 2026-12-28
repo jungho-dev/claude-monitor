@@ -469,6 +469,37 @@ async fn limits_and_ratelimit_routes_return_latest_and_history() {
     let _ = server.await;
 }
 
+// 6-4. 캐시 중단점 스위치 -----------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoint_switch_changes_only_with_the_token() {
+    let config = build_test_config("admin-breakpoint");
+    let port = config.ports.admin;
+    let _cleanup = TempDirGuard(config.data_dir.clone());
+    let ctx = build_test_context(config);
+    let server = tokio::spawn(run_admin_server(ctx.clone()));
+    wait_until_listening(port).await;
+
+    let session_id = "4f18dfc4-9521-41bb-a80b-815314cf319f";
+    let token = [("x-cm-token", TEST_ADMIN_TOKEN)];
+    for (headers, scope, expected_status, scope_after) in [
+        (&[][..], "all", 401, "off"),
+        (&token[..], "all", 200, "all"),
+        (&token[..], "maybe!", 400, "all"),
+        (&token[..], session_id, 200, session_id),
+        (&token[..], "off", 200, "off"),
+    ] {
+        let path = format!("/api/breakpoint?scope={scope}");
+        let (status, _) = post_raw(port, &path, headers, b"").await;
+        assert_eq!(status, expected_status, "{scope}");
+        let (_, _, body) = send_raw("GET", port, "/api/breakpoint", &[], b"").await;
+        let state: serde_json::Value = serde_json::from_str(&body).expect("상태 JSON");
+        assert_eq!(state["scope"], scope_after, "{scope}");
+        assert_eq!(state["marked"], 0);
+    }
+    server.abort();
+    let _ = server.await;
+}
+
 // 7. 바인드 기록 기준 수신 여부 -----------------------------------------------
 #[test]
 fn port_rows_follow_bound_record_over_connect_probe() {

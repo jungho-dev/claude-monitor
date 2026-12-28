@@ -331,6 +331,7 @@ cargo uninstall claude-monitor
 3. **키와 기본값**
     - `gateway.enabled`의 기본은 `true`이며 `false`이면 포트 `47332`를 건드리지 않음
     - `gateway.upstream_timeout_secs`는 상류 응답 헤더를 기다리는 시간의 상한(시간 초과 시 `504`)이며, 헤더가 도착한 뒤 스트리밍 본문에는 기한이 없음
+    - `gateway.cache_breakpoint`(기본 `false`)는 하위 에이전트 요청의 `CLAUDE.md` 블록 뒤에 `cache_control` 중단점 하나를 더해 같은 유형의 새 에이전트가 그 블록을 프롬프트 캐시에서 읽게 하며, `POST /api/breakpoint`로 재시작 없이 바꿈
     - `hooks.rewrite_notice`(기본 `true`)는 훅의 `additionalContext`에 `[cm]` 재작성 안내를 붙이며, `false`이면 가드 자신의 컨텍스트만 남김
     - `report.language`(`"ko"` 또는 `"en"`, 기본 `"en"`)는 예약 리포트 본문의 언어를 정함
     - `power.enabled`는 대기 감시 스레드를 시작하고, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있으면 Windows에 시스템 절전 유예(`PowerRequestSystemRequired`와 `PowerRequestExecutionRequired`를 건 전원 요청 객체 하나, `PowerRequestDisplayRequired`는 쓰지 않음)를 요청하며, 박동 자식의 두 박동 사이(`power.keep_awake`가 꺼졌거나 자식이 없으면 두 감시 주기 사이)가 `power.gap_threshold_secs`보다 크게 벌어지면 대기 구간으로 기록
@@ -349,6 +350,7 @@ hooks = 47333
 enabled = true
 upstream = "https://api.anthropic.com"
 upstream_timeout_secs = 900
+cache_breakpoint = false
 
 [hooks]
 enabled = true
@@ -426,8 +428,10 @@ gap_threshold_secs = 60
     - `GET /api/report?date=YYYY-MM-DD` 또는 `?week=YYYY-Www`는 저장된 리포트를 Markdown으로 반환(유효한 날짜나 주가 없거나 둘 다 있으면 `400`, 저장된 것이 없으면 `404`)
     - `GET /api/events`는 실시간 이벤트의 Server-Sent Events 스트림이며 15초마다 `: ping` 주석을 보냄
     - `GET /api/power`는 `enabled`, `keep_awake`, `holding`, 최근 대기 구간 32건(`id`, `start_ms`, `end_ms`, `active`)을 반환
+    - `GET /api/breakpoint`는 캐시 중단점의 `scope`(`off`, `all`, 세션 id)와 시작 이후 건수 `marked`, `skipped`(최근 사유는 `last_skip`), `rejected`를 반환
 3. **관리 47330(POST, 토큰 필요)**
     - `POST /api/reindex`는 기록 색인기를 한 번 실행
+    - `POST /api/breakpoint?scope=off`, `scope=all`, `scope=<세션 id>`는 게이트웨이가 캐시 중단점을 더할 범위를 정하며, `serve`가 끝날 때까지 유지되고 다음 시작에는 `gateway.cache_breakpoint`를 다시 따름
     - `POST /api/report?date=YYYY-MM-DD` 또는 `?week=YYYY-Www`는 일일 또는 주간 리포트를 생성해 저장하며(기본은 어제 일일 리포트), `lang=ko`나 `lang=en`은 그 요청에 한해 `[report] language`를 대체(다른 값은 `400`)
     - 모든 `POST`는 헤더 `x-cm-token`에 토큰이 필요하며 없거나 틀리면 `401`
     - 토큰은 OS가 만든 무작위 32 byte를 hex로 데이터 폴더의 `admin.token`에 기록한 것이며 `serve`를 시작할 때마다 다시 만들어짐
@@ -441,6 +445,9 @@ gap_threshold_secs = 60
     - `POST /v1/messages`의 첫 바이트, 첫 토큰, 전체 시간, 상태, 토큰 사용량(5분·1시간 캐시 쓰기 구분 포함)을 계측하며 다른 경로는 추적 없이 중계
     - 자격 증명을 포함한 요청 헤더는 hop-by-hop 헤더와 `host`를 빼고 그대로 상류로 가며 저장하지 않음
     - 응답은 버퍼링 없이 흘려보내며, 상류 연결 오류는 `502`, 응답 헤더가 `gateway.upstream_timeout_secs` 안에 오지 않으면 `504`
+    - 캐시 중단점을 켜도 에이전트 id가 있는 `POST /v1/messages`만 바뀜: 시스템 프롬프트의 중단점을 첫 메시지 블록 끝에 복사하며, 의심되면(네 개 중 남은 중단점 없음, 다른 본문 형태, 압축된 본문) 본문을 바이트 그대로 전달
+    - 표시한 요청에 API가 `400`을 답하면 원문을 한 번 다시 보내고, 원문이 성공하면 스위치가 스스로 꺼지며 warn 알림을 보냄
+    - 응답 스트림 끝에서 첫 도구 판정까지의 대기 중앙값이 세션의 최근 도구 차례 30건에서 300 ms를 넘으면 세션마다 한 시간에 최대 한 번 warn 알림을 보내며, OTLP 로그가 필요하고 사람의 승인 대기는 세지 않음
     - `anthropic-ratelimit-*`와 `retry-after` 응답 헤더, 그리고 헤더가 없어도 `429`를 rate limit 스냅샷으로 저장
     - 회사 프록시 뒤에서는 `serve`가 시작할 때 `HTTPS_PROXY`(또는 `https_proxy`)와 `NO_PROXY`(또는 `no_proxy`)를 한 번 읽으며, `http://` 프록시 주소만 지원(한계 참고)
 6. **훅 47333**

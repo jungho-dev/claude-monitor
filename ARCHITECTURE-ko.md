@@ -52,8 +52,10 @@ claude-monitor/
 │   │       │   └── tests.rs : 프록시 주소, NO_PROXY, CONNECT 협상 테스트
 │   │       ├── tap.rs : 응답 계측, 첫 바이트·첫 토큰 시각, 5분·1시간 캐시 쓰기 분리를 읽는 SSE 사용량 파서, rate-limit 스냅샷 기록
 │   │       ├── decode.rs : 계측 사본만 gzip·deflate 증분 해제
+│   │       ├── breakpoint.rs : 캐시 중단점 스위치(끔, 세션 하나, 전체)와 하위 에이전트 요청의 CLAUDE.md 블록 뒤 바이트 삽입
+│   │       ├── tool_gap.rs : 스트림 끝에서 도구 판정까지의 세션별 중앙값, 300 ms 초과 시 warn 알림
 │   │       ├── ratelimit.rs : retry-after와 anthropic-ratelimit-* 응답 헤더 추출
-│   │       └── tests.rs : 청크 경계 파싱, 계측 기록, 상류 오류, hop-by-hop 헤더
+│   │       └── tests.rs : 청크 경계 파싱, 계측 기록, 상류 오류, hop-by-hop 헤더, 가짜 상류로 중단점 중계 점검
 │   ├── hooks/
 │   │   ├── mod.rs : 훅 서버 경로, 요청 상한
 │   │   ├── chain.rs : pretool-chain 판정, 가드 응답 합성, fail-closed
@@ -259,6 +261,10 @@ flowchart LR
     - 상류 연결 오류는 `502`, 응답 헤더가 `gateway.upstream_timeout_secs` 안에 오지 않으면 `504`를 반환하며, 스트리밍 본문에는 시한이 없음
     - Claude Code의 `env`에 `ANTHROPIC_BASE_URL=http://127.0.0.1:47332`(와 `ANTHROPIC_DEFAULT_HAIKU_MODEL`)를 두면 Claude Code 자신의 API 트래픽이 이 경로를 지남
     - gzip·deflate 응답은 tap이 쓰는 사본만 해제하고 클라이언트에는 항상 원본 바이트를 전달하며, 그 밖의 인코딩(br, zstd, 다중 인코딩)은 사용량을 읽지 않음
+    - 해제기는 한 조각의 텍스트를 다음 쓰기까지 쥐고 있어 첫 토큰을 볼 때까지, 그리고 본문이 drop될 때 한 번 더 flush함: 실제 `output_tokens`가 든 마지막 `message_delta`는 gzip 트레일러와 함께 마지막 조각에 오며, 중단된 스트림에는 `message_start`의 시작 값이 남음
+    - 캐시 중단점은 바이트 삽입: 빌린 `RawValue` 조각으로 첫 콘텐츠 블록의 끝을 찾고, 마지막으로 표시된 system 블록의 표시 원문을 닫는 중괄호 앞에 넣으며, 나머지 바이트와 헤더는 그대로임(`Content-Length`만 바뀜)
+    - 스위치 범위의 세션이고, 에이전트 id가 있고, 중단점이 1~3개이며, 첫 사용자 메시지가 `CLAUDE.md`를 담은 `<system-reminder>` 블록으로 시작하고 뒤에 다른 블록이 있을 때만 적용: 꺼져 있으면 추가 파싱이 없음
+    - `tool-gap` 작업은 게이트웨이 행마다 같은 세션·에이전트의 첫 자동 `tool_decision` 이벤트를 짝지으며, 실시간 이벤트 버스만 읽고 저장하지 않음
     - 계측한 응답의 헤더에 `retry-after`나 `anthropic-ratelimit-*`가 있으면(`429`는 항상) 모델이 확정된 뒤 행과 함께 `ratelimit_snapshots` 행 하나를 저장
 7. **statusline 경로**
     - Claude Code가 statusLine 명령 `claude-monitor statusline`을 실행하고 JSON을 stdin으로 전달
@@ -533,6 +539,7 @@ sequenceDiagram
     - 상류는 `https` 주소여야 하며 rustls가 내장 웹 PKI 루트로 검증
     - 프록시 자격 증명은 환경변수의 프록시 주소에서만 오고, 디버그 출력이 가리는 Basic 토큰으로만 보관하며 기록하지 않음
     - 요청 헤더의 인증 정보는 상류로만 전달하고 저장하지 않으며, 응답 본문은 모델과 사용량만 살핌
+    - 요청 본문은 캐시 중단점 스위치만 바꾸며, 기본은 꺼짐이고 토큰으로 보호되는 관리 포트나 `config.toml`로 켬
 7. **설정 접근**
     - 목록은 훅 항목, MCP 이름, env 키 이름을 위해 `settings.json`과 `.claude.json`을 읽으며, env 값은 비교에만 쓰고 출력하거나 저장하지 않음
 8. **자식 프로세스**

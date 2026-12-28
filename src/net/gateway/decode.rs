@@ -41,7 +41,7 @@ pub fn plan_decoding(content_encoding: &str) -> EncodingPlan {
 }
 
 impl ChunkDecoder {
-    /// 압축 조각 1개를 넣고 그 시점까지 풀린 바이트 반환.
+    /// 압축 조각 1개를 넣고 풀린 바이트 반환 (이번 조각 끝부분은 다음 호출이나 flush_pending 에서 나옴).
     pub fn decode_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.failed {
             return Vec::new();
@@ -51,6 +51,21 @@ impl ChunkDecoder {
             Codec::Deflate(decoder) => (decoder.write_all(chunk), decoder.get_mut()),
         };
         if written.is_err() {
+            self.failed = true;
+        }
+        std::mem::take(sink)
+    }
+
+    /// 해제기 안에 남은 바이트 반환.
+    pub fn flush_pending(&mut self) -> Vec<u8> {
+        if self.failed {
+            return Vec::new();
+        }
+        let (flushed, sink) = match &mut self.codec {
+            Codec::Gzip(decoder) => (decoder.flush(), decoder.get_mut()),
+            Codec::Deflate(decoder) => (decoder.flush(), decoder.get_mut()),
+        };
+        if flushed.is_err() {
             self.failed = true;
         }
         std::mem::take(sink)

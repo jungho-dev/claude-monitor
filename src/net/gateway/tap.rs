@@ -227,16 +227,30 @@ impl ResponseTap {
         if self.first_byte_ms.is_none() {
             self.first_byte_ms = Some(elapsed);
         }
-        let decoded = self
-            .decoder
-            .as_mut()
-            .map(|decoder| decoder.decode_chunk(chunk));
+        let awaits_first_token = self.sse.is_some() && self.first_token_ms.is_none();
+        let decoded = self.decoder.as_mut().map(|decoder| {
+            let mut plain = decoder.decode_chunk(chunk);
+            // 첫 토큰 시각이 한 조각 늦지 않게 비움
+            if awaits_first_token {
+                plain.extend(decoder.flush_pending());
+            }
+            plain
+        });
         let payload = decoded.as_deref().unwrap_or(chunk);
+        self.read_payload(payload);
+        let saw_first_delta = self
+            .sse
+            .as_ref()
+            .is_some_and(|parser| parser.saw_first_delta);
+        if saw_first_delta && self.first_token_ms.is_none() {
+            self.first_token_ms = Some(elapsed);
+        }
+    }
+
+    // 6-4. 해제된 바이트 판독
+    fn read_payload(&mut self, payload: &[u8]) {
         if let Some(parser) = self.sse.as_mut() {
             parser.feed(payload);
-            if parser.saw_first_delta && self.first_token_ms.is_none() {
-                self.first_token_ms = Some(elapsed);
-            }
         }
         if let Some(tail) = self.json_tail.as_mut() {
             if tail.len() + payload.len() > MAX_JSON_TAIL_BYTES {
@@ -262,7 +276,10 @@ impl Drop for ResponseTap {
             .gateway_active_streams
             .fetch_sub(1, Ordering::Relaxed);
 
-        // 2. 사용량 확정
+        // 2. 사용량 확정 (마지막 조각의 message_delta 는 해제기에 남아 있음)
+        if let Some(mut decoder) = self.decoder.take() {
+            self.read_payload(&decoder.flush_pending());
+        }
         let tally = if let Some(parser) = self.sse.take() {
             parser.tally
         } else if let Some(tail) = self.json_tail.take() {

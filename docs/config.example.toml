@@ -18,6 +18,8 @@ hooks = 47333
 enabled = true
 upstream = "https://api.anthropic.com"
 upstream_timeout_secs = 900
+# true: add a cache breakpoint after the CLAUDE.md block of subagent requests, so a new agent of the same type reads it from the cache; POST /api/breakpoint changes it while serve runs
+cache_breakpoint = false
 
 # Hook acceleration (pretool-chain: rewrite, then the existing guard checks again)
 [hooks]
