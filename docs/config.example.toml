@@ -36,6 +36,8 @@ enabled = true
 # projects_dir = "C:/Users/<user>/.claude/projects"
 interval_secs = 30
 backfill_days = 7
+# Tools whose read of a skills/<name>/SKILL.md counts as a skill load: a full tool name, or an MCP tool name without mcp__<server>__; after a tool is renamed, add the new name and restart serve
+skill_read_tools = ["Read", "read-whole-files", "file-read"]
 
 # Daily and weekly reports (weekly = ISO week, Mon-Sun, written on Monday's run as YYYY-Www)
 [report]

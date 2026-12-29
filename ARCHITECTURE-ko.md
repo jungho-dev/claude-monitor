@@ -460,6 +460,7 @@ sequenceDiagram
     - 같은 단계가 `index_backfill_pending` 표식을 남기며, 새 바이너리의 다음 색인기 실행이 커서를 한 번 더 비우고 표식을 지움
     - `PRAGMA user_version` 4: OTLP 선점·가림 이름 도구 행이나 빈 `detail`의 `Agent` 행이 있는 이전 DB에 `index_reread_agent_detail` 표식을 한 번 남기며, 이전 바이너리는 이 테이블을 모르므로 표식을 지울 수 없음
     - `skill_loads` 테이블이 없던 때에 색인된 DB에는 그 테이블을 만드는 트랜잭션에서 `index_reread_skill_loads` 표식을 남기므로, 표식은 한 번만 생기고 백필 구간의 스킬 로드가 채워짐
+    - `index_skill_read_tools`는 마지막 색인이 쓴 `indexer.skill_read_tools` 이름을 담으며, 여기 없는 이름이 설정에 있으면 같은 트랜잭션에서 `index_reread_skill_loads` 표식을 남기므로 읽기 도구 이름이 바뀌어도 설정 수정과 재시작만 하면 됨
     - 두 다시 읽기 표식 중 하나라도 있는 동안 새 바이너리의 다음 색인기 실행은 저장된 커서를 믿지 않고 백필 구간 전체를 다시 읽으며(커서를 지우지 않으므로 함께 도는 이전 색인기가 파일을 건너뛰게 만들 수 없음), 일부 기록 파일이 없어도 끝나면 두 표식을 모두 지우고, 실패한 실행은 다음 실행을 위해 표식을 남기며, 있지만 목록을 읽지 못한 기록 루트는 빈 목록으로 읽는 대신 실행을 실패시킴
     - `indexer.backfill_days`보다 오래되었거나 기록 파일이 사라진 `Agent` 행은 빈 `detail`로 남음
     - 조회 인덱스 3개(`api_requests` 출처·`ts`, `tool_calls` 도구 이름·`ts`, `hook_events` 결과·`ts`)는 `serve`와 `index` 명령만 `Store::build_query_indexes`로 만들고 대시보드와 `report`는 만들지 않으며, `index`는 색인 전에 만듦

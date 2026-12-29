@@ -27,6 +27,8 @@ pub struct ScanRequest<'a> {
     pub start_offset: u64,
     // 직전 트리거 줄 시각 (이어 읽기 상태)
     pub trigger_ms: Option<i64>,
+    // SKILL.md 읽기로 세는 도구 이름 (설정 indexer.skill_read_tools)
+    pub skill_read_tools: &'a [String],
 }
 
 // 2. 읽기 결과 ----------------------------------------------------------------
@@ -39,7 +41,8 @@ pub struct ScanOutput {
 }
 
 // 3. 줄 해석 문맥 -------------------------------------------------------------
-struct LineContext {
+struct LineContext<'a> {
+    skill_read_tools: &'a [String],
     project: String,
     is_subagent: bool,
     agent_label: String,
@@ -84,6 +87,7 @@ pub fn scan_transcript_file(request: &ScanRequest) -> anyhow::Result<ScanOutput>
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut context = LineContext {
+        skill_read_tools: request.skill_read_tools,
         project: file.project.clone(),
         is_subagent: file.is_subagent,
         agent_label: "main".to_string(),
@@ -355,10 +359,16 @@ fn apply_line(state: &mut ScanState, context: &LineContext, line: TranscriptLine
             detail,
         });
 
-        // 4-1. SKILL.md 전체 읽기 (줄 범위 읽기 도구는 제외)
-        let is_file_read = tool_name == "Read"
-            || (tool_name.starts_with("mcp__") && tool_name.ends_with("__file-read"));
-        let Some(input) = block.input.as_ref().filter(|_| is_file_read) else {
+        // 4-1. SKILL.md 전체 읽기 (설정에 적힌 도구만, MCP 도구는 서버 이름을 뺀 이름으로도 맞음)
+        let short_name = tool_name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .map_or(tool_name.as_str(), |(_, name)| name);
+        let is_skill_read = context
+            .skill_read_tools
+            .iter()
+            .any(|name| name == tool_name || name == short_name);
+        let Some(input) = block.input.as_ref().filter(|_| is_skill_read) else {
             continue;
         };
         for skill in &input.skill_files {

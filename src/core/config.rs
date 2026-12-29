@@ -74,6 +74,8 @@ pub struct IndexerConfig {
     pub projects_dir: Option<PathBuf>,
     pub interval_secs: u64,
     pub backfill_days: u32,
+    // SKILL.md 읽기로 세는 도구 (전체 이름, 또는 mcp__<서버>__ 뒤의 이름)
+    pub skill_read_tools: Vec<String>,
 }
 
 // 6. 리포트 설정 --------------------------------------------------------------
@@ -189,6 +191,9 @@ impl Default for IndexerConfig {
             projects_dir: None,
             interval_secs: 30,
             backfill_days: 7,
+            skill_read_tools: ["Read", "read-whole-files", "file-read"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }
@@ -482,6 +487,13 @@ fn validate_config_file(file: &ConfigFile) -> anyhow::Result<()> {
             }
         }
     }
+
+    // 6. 스킬 읽기 도구 이름 (빈 이름과 앞뒤 공백은 어떤 도구와도 맞지 않으므로 거부)
+    for name in &file.indexer.skill_read_tools {
+        if name.is_empty() || name.trim() != name {
+            bail!("indexer.skill_read_tools 이름 오류 (빈 값 또는 앞뒤 공백): {name:?}");
+        }
+    }
     Ok(())
 }
 
@@ -500,6 +512,26 @@ mod tests {
         assert_eq!(parsed.hooks.relay_target, "http://127.0.0.1:47321");
         assert!(parsed.gateway.enabled);
         assert!(!parsed.gateway.cache_breakpoint);
+        assert_eq!(
+            parsed.indexer.skill_read_tools,
+            IndexerConfig::default().skill_read_tools
+        );
+    }
+
+    // 1-1. 스킬 읽기 도구 이름 ------------------------------------------------
+    #[test]
+    fn reads_skill_read_tools_and_rejects_blank_names() {
+        let named: ConfigFile =
+            toml::from_str("[indexer]\nskill_read_tools = [\"open-files\"]").expect("이름 파싱");
+        assert_eq!(named.indexer.skill_read_tools, ["open-files"]);
+        validate_config_file(&named).expect("이름 통과");
+        let blank: ConfigFile =
+            toml::from_str("[indexer]\nskill_read_tools = [\" \"]").expect("빈 이름 파싱");
+        let message = format!(
+            "{:#}",
+            validate_config_file(&blank).expect_err("빈 이름 거부")
+        );
+        assert!(message.contains("skill_read_tools"), "{message}");
     }
 
     // 2. 포트 0·중복 거부 -----------------------------------------------------

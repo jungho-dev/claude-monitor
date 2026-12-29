@@ -11,6 +11,7 @@ pub mod ratelimit;
 use crate::core::model::{DataSource, IngestBatch, IngestCounts};
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -111,6 +112,9 @@ CREATE TABLE IF NOT EXISTS skill_loads (
 CREATE INDEX IF NOT EXISTS idx_skill_loads_ts ON skill_loads(ts);
 CREATE TABLE IF NOT EXISTS index_reread_skill_loads (
     marker INTEGER PRIMARY KEY CHECK (marker = 1)
+);
+CREATE TABLE IF NOT EXISTS index_skill_read_tools (
+    name TEXT PRIMARY KEY
 );
 ";
 
@@ -561,6 +565,41 @@ impl Store {
             }
             tx.commit()?;
             Ok(pending)
+        })
+    }
+
+    // 2-5-2. 스킬 읽기 도구 이름 저장 (처음 보는 이름이 있고 색인한 기록도 있으면 재읽기 표식을 심고 true)
+    pub fn save_skill_read_tools(&self, names: &[String]) -> anyhow::Result<bool> {
+        self.with_conn(|conn| {
+            // 1. 저장된 이름과 비교 (같으면 쓰지 않음)
+            let mut stmt = conn.prepare("SELECT name FROM index_skill_read_tools")?;
+            let saved: BTreeSet<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let wanted: BTreeSet<String> = names.iter().cloned().collect();
+            if saved == wanted {
+                return Ok(false);
+            }
+
+            // 2. 이름 교체와 표식은 한 트랜잭션
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM index_skill_read_tools", [])?;
+            for name in &wanted {
+                tx.execute(
+                    "INSERT INTO index_skill_read_tools (name) VALUES (?1)",
+                    [name],
+                )?;
+            }
+            let mut planted = false;
+            if !wanted.is_subset(&saved) {
+                planted = tx.execute(
+                    "INSERT OR IGNORE INTO index_reread_skill_loads (marker) SELECT 1 \
+                     WHERE EXISTS (SELECT 1 FROM index_cursors)",
+                    [],
+                )? > 0;
+            }
+            tx.commit()?;
+            Ok(planted)
         })
     }
 

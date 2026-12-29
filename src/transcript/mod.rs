@@ -67,6 +67,10 @@ pub fn index_transcripts_with_events(
     if store.consume_index_backfill()? {
         eprintln!("[cm] 색인 커서 초기화: 새 열 백필을 위해 전체 다시 읽음");
     }
+    // 설정에 새 읽기 도구 이름이 생기면 재읽기 표식을 심음 (이미 지나간 기록의 읽기도 셈)
+    if store.save_skill_read_tools(&config.indexer.skill_read_tools)? {
+        eprintln!("[cm] 스킬 읽기 도구 이름 추가: 구간 전체 다시 읽음");
+    }
     // 판 갱신 재읽기 표식 (이전 판은 모르는 테이블): 저장된 커서를 무시하고 구간 전체를 다시 읽은 뒤 지움
     // (같이 도는 이전 바이너리가 커서를 다시 채워도 건너뛰지 않음, 실행이 중간에 실패하면 표식이 남아 다음 실행이 다시 읽음)
     let reread: bool = store.with_conn(|conn| {
@@ -111,6 +115,7 @@ pub fn index_transcripts_with_events(
             file,
             start_offset,
             trigger_ms,
+            skill_read_tools: &config.indexer.skill_read_tools,
         };
         let output = match scan_transcript_file(&request) {
             Ok(output) => output,

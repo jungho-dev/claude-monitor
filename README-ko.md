@@ -333,6 +333,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs`는 상류 응답 헤더를 기다리는 시간의 상한(시간 초과 시 `504`)이며, 헤더가 도착한 뒤 스트리밍 본문에는 기한이 없음
     - `gateway.cache_breakpoint`(기본 `false`)는 하위 에이전트 요청의 `CLAUDE.md` 블록 뒤에 `cache_control` 중단점 하나를 더해 같은 유형의 새 에이전트가 그 블록을 프롬프트 캐시에서 읽게 하며, `POST /api/breakpoint`로 재시작 없이 바꿈
     - `hooks.rewrite_notice`(기본 `true`)는 훅의 `additionalContext`에 `[cm]` 재작성 안내를 붙이며, `false`이면 가드 자신의 컨텍스트만 남김
+    - `indexer.skill_read_tools`는 `skills/<이름>/SKILL.md`를 읽으면 스킬 로드로 세는 도구 목록이며, 도구 전체 이름(`Read`)이나 `mcp__<서버>__`를 뺀 MCP 도구 이름(`read-whole-files`)을 적음. 도구 이름이 바뀌면 새 이름을 더하고 `serve`를 재시작하며, 다음 색인이 `backfill_days` 구간을 한 번 다시 읽으므로 재시작 전에 새 이름으로 읽은 것도 셈. 이름을 빼도 이미 센 읽기는 남고, 빈 목록이면 파일 읽기를 세지 않음
     - `report.language`(`"ko"` 또는 `"en"`, 기본 `"en"`)는 예약 리포트 본문의 언어를 정함
     - `power.enabled`는 대기 감시 스레드를 시작하고, `power.keep_awake`는 게이트웨이 스트림이 열려 있거나 `power.awake_grace_secs` 안에 게이트웨이 요청이나 훅 호출이 있으면 Windows에 시스템 절전 유예(`PowerRequestSystemRequired`와 `PowerRequestExecutionRequired`를 건 전원 요청 객체 하나, `PowerRequestDisplayRequired`는 쓰지 않음)를 요청하며, 박동 자식의 두 박동 사이(`power.keep_awake`가 꺼졌거나 자식이 없으면 두 감시 주기 사이)가 `power.gap_threshold_secs`보다 크게 벌어지면 대기 구간으로 기록
 
@@ -364,6 +365,7 @@ enabled = true
 # projects_dir = "C:/Users/<user>/.claude/projects"
 interval_secs = 30
 backfill_days = 7
+skill_read_tools = ["Read", "read-whole-files", "file-read"]
 
 [report]
 enabled = true
