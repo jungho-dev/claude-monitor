@@ -56,26 +56,31 @@ pub fn sample_state_with_snapshot() -> AppState {
                 port: 47330,
                 enabled: true,
                 listening: true,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "otlp".to_string(),
                 port: 47331,
                 enabled: true,
                 listening: true,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "gateway".to_string(),
                 port: 47332,
                 enabled: true,
                 listening: true,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "hooks".to_string(),
                 port: 47333,
                 enabled: true,
                 listening: false,
+                ..PortStatus::default()
             },
         ],
+        paths: Vec::new(),
         counters: CounterSnapshot::default(),
     };
     let overview = OverviewStats {

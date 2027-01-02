@@ -1,0 +1,28 @@
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:48380",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:48380/anthropic",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-test"
+  },
+  "allowedHttpHookUrls": [
+    "http://127.0.0.1:47321/hook/*"
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:47321/hook/pretool-guard",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

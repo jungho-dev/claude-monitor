@@ -11,7 +11,7 @@ use super::{
 };
 use crate::core::config::ReportLanguage;
 use crate::core::model::{ApiRequestRow, DataSource, IngestBatch, OtelEventRow, ToolCallRow};
-use crate::net::admin::run_admin_server;
+use crate::net::admin::test_support::run_admin_server;
 use crate::net::admin::test_support::{
     TEST_ADMIN_TOKEN, build_test_config, build_test_context, send_raw, wait_until_listening,
 };

@@ -1,5 +1,5 @@
 //! hooks/mod.rs
-//! 훅 포트: Bash 재작성 후 가드 재검사 체인, 계측 중계, command 훅용 클라이언트.
+//! 훅 포트(이전 주소): Bash 재작성 후 가드 재검사 체인, 계측 중계, command 훅용 클라이언트, 한도 스냅샷 접수.
 
 pub mod chain;
 pub mod client;
@@ -19,9 +19,8 @@ pub use client::run_hook_client;
 use crate::core::context::AppContext;
 use crate::core::model::HookEventRow;
 use crate::net::common::{
-    ResponseBody, full_body, serve_local_http, serve_local_listener, text_response,
+    ResponseBody, bind_local_listener, full_body, json_response, serve_held_listener, text_response,
 };
-use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
@@ -42,40 +41,52 @@ struct HookState {
 
 // 2. 훅 서버 ------------------------------------------------------------------
 pub async fn run_hook_server(ctx: Arc<AppContext>) -> anyhow::Result<()> {
-    let port = ctx.config.ports.hooks;
-    let state = Arc::new(HookState {
-        ctx,
-        upstream: UpstreamClient::build_upstream_client(),
-    });
-    serve_local_http(port, move |req| {
-        let state = Arc::clone(&state);
-        async move { route_hook_request(&state, req).await }
-    })
-    .await
+    let listener = bind_local_listener(ctx.config.ports.hooks)?;
+    run_hook_server_on(ctx, listener).await
 }
 
-/// 선점한 std 리스너로 훅 서버 실행.
+/// 선점한 std 리스너로 훅 서버 실행 (이전 주소, 한도 스냅샷의 새 주소는 앞단의 `/hook/statusline`).
 pub async fn run_hook_server_on(
     ctx: Arc<AppContext>,
     listener: std::net::TcpListener,
 ) -> anyhow::Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("훅 리스너 비차단 전환 실패")?;
-    let listener =
-        tokio::net::TcpListener::from_std(listener).context("훅 리스너 런타임 등록 실패")?;
     let state = Arc::new(HookState {
         ctx,
         upstream: UpstreamClient::build_upstream_client(),
     });
-    serve_local_listener(listener, move |req| {
+    serve_held_listener(listener, move |req| {
+        let counters = &state.ctx.counters;
+        counters.hooks_hits.record_request(req.uri().path());
         let state = Arc::clone(&state);
         async move { route_hook_request(&state, req).await }
     })
     .await
 }
 
-// 3. 요청 분기 ----------------------------------------------------------------
+// 3. 한도 스냅샷 접수 ---------------------------------------------------------
+/// statusLine 지표 저장 (앞단과 이전 훅 포트가 함께 씀, 훅 이벤트로 기록하지 않음).
+pub(crate) async fn receive_statusline(
+    ctx: Arc<AppContext>,
+    req: Request<Incoming>,
+) -> Response<ResponseBody> {
+    // 1. 본문 수집
+    if req.method() != Method::POST {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let limited = Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES);
+    let Ok(collected) = limited.collect().await else {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+    };
+
+    // 2. 저장과 응답
+    let intake = statusline::record_statusline_snapshot(&ctx, &collected.to_bytes()).await;
+    if intake == statusline::StatuslineIntake::Malformed {
+        return text_response(StatusCode::BAD_REQUEST, "invalid statusline payload");
+    }
+    json_response(StatusCode::OK, &serde_json::json!({}))
+}
+
+// 4. 요청 분기 ----------------------------------------------------------------
 async fn route_hook_request(state: &HookState, req: Request<Incoming>) -> Response<ResponseBody> {
     // 1. 상태 확인
     let started = Instant::now();
@@ -83,6 +94,11 @@ async fn route_hook_request(state: &HookState, req: Request<Incoming>) -> Respon
     let path = req.uri().path().to_string();
     if method == Method::GET && path == "/health" {
         return text_response(StatusCode::OK, "ok");
+    }
+
+    // 1-1. 한도 스냅샷
+    if path == "/hook/statusline" {
+        return receive_statusline(Arc::clone(&state.ctx), req).await;
     }
     if method != Method::POST {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -99,7 +115,6 @@ async fn route_hook_request(state: &HookState, req: Request<Incoming>) -> Respon
 
     // 3. 경로 판별
     let is_chain = path == "/hook/pretool-chain";
-    let is_statusline = path == "/hook/statusline";
     let relay_route: Option<String> = path.strip_prefix("/hook/relay/").map(str::to_string);
     if let Some(route) = &relay_route {
         let valid = !route.is_empty()
@@ -109,23 +124,8 @@ async fn route_hook_request(state: &HookState, req: Request<Incoming>) -> Respon
         if !valid {
             return text_response(StatusCode::BAD_REQUEST, "invalid relay route");
         }
-    } else if !is_chain && !is_statusline {
+    } else if !is_chain {
         return text_response(StatusCode::NOT_FOUND, "not found");
-    }
-
-    // 3-1. 한도 스냅샷 (훅 이벤트로 기록하지 않음)
-    if is_statusline {
-        if statusline::record_statusline_snapshot(&state.ctx, &body).await
-            == statusline::StatuslineIntake::Malformed
-        {
-            return text_response(StatusCode::BAD_REQUEST, "invalid statusline payload");
-        }
-        let mut response = Response::new(full_body(Bytes::from_static(b"{}")));
-        response.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/json; charset=utf-8"),
-        );
-        return response;
     }
 
     // 4. 체인 판정

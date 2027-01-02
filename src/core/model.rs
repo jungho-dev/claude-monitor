@@ -238,6 +238,11 @@ pub struct PortStatus {
     pub port: u16,
     pub enabled: bool,
     pub listening: bool,
+    // 기동 뒤 요청 수와 마지막 요청 시각 (/health 제외, 이 필드가 없던 이전 serve 응답은 0 과 없음)
+    #[serde(default)]
+    pub hits: u64,
+    #[serde(default)]
+    pub last_hit: Option<String>,
 }
 
 // 12. 카운터 스냅샷 -----------------------------------------------------------
@@ -269,5 +274,8 @@ pub struct StatusSnapshot {
     pub data_dir: String,
     pub claude_home: String,
     pub ports: Vec<PortStatus>,
+    // 관리 포트가 받는 경로 (이 필드가 없던 이전 serve 응답은 빈 값)
+    #[serde(default)]
+    pub paths: Vec<String>,
     pub counters: CounterSnapshot,
 }

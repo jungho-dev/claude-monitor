@@ -1,5 +1,5 @@
 //! statusline/mod.rs
-//! statusLine 연동 명령: stdin 지표를 훅 포트로 전송하고 한 줄 출력 (기존 명령 감싸기 지원).
+//! statusLine 연동 명령: stdin 지표를 관리 포트로 전송하고 한 줄 출력 (기존 명령 감싸기 지원).
 
 use crate::core::config::AppConfig;
 use crate::hooks::client::blocking_http_request;
@@ -33,7 +33,7 @@ pub fn run_statusline(config: &AppConfig, wrap: &[String], append: bool) -> anyh
     // 2. 실행과 출력
     let mut stdout = std::io::stdout().lock();
     Ok(run_statusline_with(
-        config.ports.hooks,
+        config.ports.admin,
         wrap,
         append,
         &raw,

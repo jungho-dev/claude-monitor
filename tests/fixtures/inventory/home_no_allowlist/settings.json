@@ -1,6 +1,6 @@
 {
   "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:48382"
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:48380/anthropic"
   },
   "hooks": {
     "PreToolUse": [

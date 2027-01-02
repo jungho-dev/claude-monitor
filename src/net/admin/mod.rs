@@ -1,5 +1,5 @@
 //! net/admin/mod.rs
-//! 관리 포트: 상태·집계 JSON, 토큰 보호 재색인·리포트 실행 (SSE 는 events, 클라이언트는 client).
+//! 관리 요청: 상태·집계 JSON, 토큰 보호 재색인·리포트 실행 (수신은 front, SSE 는 events, 클라이언트는 client).
 
 mod client;
 mod events;
@@ -11,15 +11,13 @@ mod tests;
 pub use client::{fetch_status_blocking, post_admin_blocking};
 
 use crate::core::config::{AppConfig, ReportLanguage};
-use crate::core::context::AppContext;
+use crate::core::context::{AddressHits, AppContext};
 use crate::core::model::{PortStatus, StatusSnapshot};
-use crate::net::common::{
-    ResponseBody, full_body, json_response, serve_local_http, serve_local_listener, text_response,
-};
+use crate::net::common::{ResponseBody, full_body, json_response, text_response};
+use crate::net::front::FRONT_PATHS;
 use crate::net::gateway::BreakpointScope;
 use crate::serve::{BOUND_LISTENER_NAMES, BUILD_ID};
 use crate::{report, transcript};
-use anyhow::Context;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, SecondsFormat, Utc};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
@@ -44,35 +42,9 @@ enum ReportTarget {
     Week(NaiveDate),
 }
 
-// 1. 관리 서버 ----------------------------------------------------------------
-pub async fn run_admin_server(ctx: Arc<AppContext>) -> anyhow::Result<()> {
-    let port = ctx.config.ports.admin;
-    serve_local_http(port, move |req| {
-        let ctx = Arc::clone(&ctx);
-        async move { route_admin_request(ctx, req).await }
-    })
-    .await
-}
-
-/// 선점한 std 리스너로 관리 서버 실행 (기동 직전 포트 검사 틈 제거).
-pub async fn run_admin_server_on(
-    ctx: Arc<AppContext>,
-    listener: std::net::TcpListener,
-) -> anyhow::Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("관리 리스너 비차단 전환 실패")?;
-    let listener =
-        tokio::net::TcpListener::from_std(listener).context("관리 리스너 런타임 등록 실패")?;
-    serve_local_listener(listener, move |req| {
-        let ctx = Arc::clone(&ctx);
-        async move { route_admin_request(ctx, req).await }
-    })
-    .await
-}
-
-// 2. 요청 분기 ----------------------------------------------------------------
-async fn route_admin_request(
+// 1. 요청 분기 ----------------------------------------------------------------
+/// 앞단이 넘긴 관리 요청 처리.
+pub(crate) async fn route_admin_request(
     ctx: Arc<AppContext>,
     req: Request<Incoming>,
 ) -> Response<ResponseBody> {
@@ -127,7 +99,7 @@ async fn route_admin_request(
     }
 }
 
-// 3. 상태 응답 ----------------------------------------------------------------
+// 2. 상태 응답 ----------------------------------------------------------------
 async fn respond_status(ctx: &Arc<AppContext>) -> Response<ResponseBody> {
     // 1. 포트 목록
     let planned = ctx.config.planned_ports();
@@ -137,7 +109,7 @@ async fn respond_status(ctx: &Arc<AppContext>) -> Response<ResponseBody> {
         build_port_rows(planned, BOUND_LISTENER_NAMES.get().map(Vec::as_slice))
     })
     .await;
-    let port_rows = match probed {
+    let mut port_rows = match probed {
         Ok(rows) => rows,
         Err(_) => {
             return json_response(
@@ -147,7 +119,19 @@ async fn respond_status(ctx: &Arc<AppContext>) -> Response<ResponseBody> {
         }
     };
 
-    // 3. 스냅샷 구성
+    // 3. 주소별 요청 수 (이전 주소를 아직 쓰는 세션이 있는지 확인하는 근거)
+    let counters = &ctx.counters;
+    for row in &mut port_rows {
+        let hits: &AddressHits = match row.name.as_str() {
+            "admin" => &counters.admin_hits,
+            "otlp" => &counters.otlp_hits,
+            "hooks" => &counters.hooks_hits,
+            _ => &counters.gateway_hits,
+        };
+        (row.hits, row.last_hit) = hits.read_hits();
+    }
+
+    // 4. 스냅샷 구성
     let snapshot = StatusSnapshot {
         version: env!("CARGO_PKG_VERSION").to_string(),
         build_id: BUILD_ID.clone(),
@@ -157,12 +141,13 @@ async fn respond_status(ctx: &Arc<AppContext>) -> Response<ResponseBody> {
         data_dir: ctx.config.data_dir.display().to_string(),
         claude_home: ctx.config.claude_home.display().to_string(),
         ports: port_rows,
+        paths: FRONT_PATHS.map(str::to_string).to_vec(),
         counters: ctx.counters.snapshot_counters(),
     };
     json_response(StatusCode::OK, &snapshot)
 }
 
-// 3-1. 포트 행 구성 -----------------------------------------------------------
+// 2-1. 포트 행 구성 -----------------------------------------------------------
 /// 바인드 기록이 있으면 이 프로세스가 잡은 포트만 수신 중, 없으면 연결 시도로 판정.
 fn build_port_rows(
     planned: Vec<(&'static str, u16, bool)>,
@@ -189,6 +174,7 @@ fn build_port_rows(
                 port,
                 enabled,
                 listening,
+                ..PortStatus::default()
             }
         })
         .collect()

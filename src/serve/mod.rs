@@ -20,8 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use tokio::runtime::Builder;
-use tokio::sync::{broadcast, oneshot};
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 pub const SERVE_LOG_FILE_NAME: &str = "serve.log";
@@ -57,7 +57,7 @@ struct PlannedListeners {
 }
 
 // 2. 포트 선점 ----------------------------------------------------------------
-// 리스너를 서버까지 유지, OTLP·게이트웨이 실패는 생략
+// 리스너를 서버까지 유지, 관리 포트 실패는 중단, 이전 주소(OTLP·훅·게이트웨이) 실패는 생략
 fn bind_planned_listeners(config: &AppConfig) -> anyhow::Result<PlannedListeners> {
     let mut bound: HashMap<&'static str, TcpListener> = HashMap::new();
     for (name, port, enabled) in config.planned_ports() {
@@ -68,7 +68,7 @@ fn bind_planned_listeners(config: &AppConfig) -> anyhow::Result<PlannedListeners
             Ok(listener) => {
                 bound.insert(name, listener);
             }
-            Err(err) if matches!(name, "admin" | "hooks") => {
+            Err(err) if name == "admin" => {
                 bail!("{name} 포트 {port} 사용 불가 (다른 serve 실행 중일 수 있음): {err}")
             }
             Err(err) => eprintln!("[cm] {name} 포트 {port} 사용 불가, 해당 서버 생략: {err}"),
@@ -85,6 +85,12 @@ fn bind_planned_listeners(config: &AppConfig) -> anyhow::Result<PlannedListeners
 
 // 3. 상주 실행 ----------------------------------------------------------------
 pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
+    // 0. 우선순위 (낮춘 셸에서 기동해도 모델 중계가 밀리지 않게 보통으로 되돌림)
+    #[cfg(windows)]
+    if let Err(err) = restore_normal_priority() {
+        eprintln!("[cm] 우선순위 설정 실패 (serve 계속): {err}");
+    }
+
     // 1. 게이트웨이 상류 검증 (포트 선점 전 빠른 실패)
     if config.gateway.enabled {
         net::gateway::validate_gateway_upstream(&config.gateway)?;
@@ -144,48 +150,32 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
         eprintln!("[cm] 대기 감시 스레드 생성 실패 (serve 계속): {err}");
     }
 
-    // 6. 게이트웨이 전용 런타임 (훅·색인 부하와 스트리밍 중계 분리)
-    let mut gateway_exit_rx: Option<oneshot::Receiver<String>> = None;
-    if let Some(gateway_listener) = gateway_listener {
-        let gateway_ctx = Arc::clone(&ctx);
-        let (gateway_exit_tx, receiver) = oneshot::channel::<String>();
-        gateway_exit_rx = Some(receiver);
-        thread::Builder::new()
-            .name("cm-gateway".to_string())
-            .spawn(move || {
-                let exit_reason = match Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("cm-gateway-worker")
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => {
-                        match runtime.block_on(net::gateway::run_gateway_server_on(
-                            gateway_ctx,
-                            gateway_listener,
-                        )) {
-                            Ok(()) => "서버가 반환됨".to_string(),
-                            Err(err) => format!("{err:#}"),
-                        }
-                    }
-                    Err(err) => format!("런타임 생성 실패: {err}"),
-                };
-                eprintln!("[cm] 게이트웨이 종료: {exit_reason}");
-                let _ = gateway_exit_tx.send(exit_reason);
-            })
-            .context("게이트웨이 스레드 생성 실패")?;
-    }
+    // 6. 앞단 런타임 (관리 포트 수신과 모델 중계, 조회·훅·색인 부하와 분리)
+    let front_runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("cm-front")
+        .enable_all()
+        .build()
+        .context("앞단 런타임 생성 실패")?;
 
-    // 7. 주 런타임 (관리, OTLP, 훅, 색인, 리포트)
+    // 7. 주 런타임 (관리 조회, OTLP, 훅, 색인, 리포트)
     let runtime = Builder::new_multi_thread()
         .thread_name("cm-main")
         .enable_all()
         .build()
         .context("주 런타임 생성 실패")?;
+    let front_handle = front_runtime.handle().clone();
     runtime.block_on(async move {
         let mut tasks: JoinSet<(&'static str, anyhow::Result<()>)> = JoinSet::new();
-        let admin_server = net::admin::run_admin_server_on(Arc::clone(&ctx), admin_listener);
-        tasks.spawn(async move { ("admin", admin_server.await) });
+        let main_handle = Handle::current();
+        let front = net::front::run_front_server_on(Arc::clone(&ctx), admin_listener, main_handle);
+        tasks.spawn_on(async move { ("front", front.await) }, &front_handle);
+
+        // 이전 주소
+        if let Some(gateway_listener) = gateway_listener {
+            let gateway = net::gateway::run_gateway_server_on(Arc::clone(&ctx), gateway_listener);
+            tasks.spawn_on(async move { ("gateway", gateway.await) }, &front_handle);
+        }
         if let Some(otlp_listener) = otlp_listener {
             let otlp_server = net::otlp::run_otlp_server_on(Arc::clone(&ctx), otlp_listener);
             tasks.spawn(async move { ("otlp", otlp_server.await) });
@@ -207,7 +197,7 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
             tasks.spawn(async move { ("report", scheduler.await) });
         }
         eprintln!(
-            "[cm] serve 시작: admin {} / otlp {} / hooks {} / gateway {} ({})",
+            "[cm] serve 시작: {} (이전 주소: otlp {} / hooks {} / gateway {}), 모델 중계 {}",
             ctx.config.ports.admin,
             ctx.config.ports.otlp,
             ctx.config.ports.hooks,
@@ -251,57 +241,67 @@ pub fn run_serve(config: AppConfig) -> anyhow::Result<()> {
                 eprintln!("[cm] 종료 신호 수신");
                 Ok(())
             }
-            supervised = supervise(tasks, gateway_exit_rx, notify) => supervised,
+            supervised = supervise(tasks, notify) => supervised,
         };
         outcome
     })
 }
 
+// 3-1. 프로세스 우선순위 ------------------------------------------------------
+#[cfg(windows)]
+mod ffi {
+    pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        pub fn SetPriorityClass(process: *mut core::ffi::c_void, priority_class: u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn restore_normal_priority() -> std::io::Result<()> {
+    // SAFETY: 닫을 필요 없는 현재 프로세스 의사 핸들만 넘김
+    let changed =
+        unsafe { ffi::SetPriorityClass(ffi::GetCurrentProcess(), ffi::NORMAL_PRIORITY_CLASS) };
+    if changed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // 4. 작업 감독 ----------------------------------------------------------------
-/// 관리·훅 종료와 panic 은 serve 중단, 그 외 종료는 알림 후 계속 대기.
+/// 앞단·훅 종료와 panic 은 serve 중단, 그 외 종료는 알림 후 계속 대기.
 async fn supervise(
     mut tasks: JoinSet<(&'static str, anyhow::Result<()>)>,
-    mut gateway_exit_rx: Option<oneshot::Receiver<String>>,
     notify: impl Fn(&str),
 ) -> anyhow::Result<()> {
     loop {
-        tokio::select! {
-            joined = tasks.join_next() => {
-                // 1. 종료 작업 판별 (panic 은 중단)
-                let (name, outcome) = match joined {
-                    Some(Ok(finished)) => finished,
-                    Some(Err(err)) => {
-                        eprintln!("[cm] 작업 panic: {err}");
-                        return Err(anyhow::anyhow!("작업 panic 으로 serve 중단: {err}"));
-                    }
-                    None => {
-                        eprintln!("[cm] 작업 종료: 실행 중인 작업 없음");
-                        return Err(anyhow::anyhow!("작업 종료로 serve 중단: 실행 중인 작업 없음"));
-                    }
-                };
-                let reason = match outcome {
-                    Ok(()) => "작업이 반환됨".to_string(),
-                    Err(err) => format!("{err:#}"),
-                };
+        // 1. 종료 작업 판별 (panic 은 중단)
+        let (name, outcome) = match tasks.join_next().await {
+            Some(Ok(finished)) => finished,
+            Some(Err(err)) => {
+                eprintln!("[cm] 작업 panic: {err}");
+                return Err(anyhow::anyhow!("작업 panic 으로 serve 중단: {err}"));
+            }
+            None => {
+                eprintln!("[cm] 작업 종료: 실행 중인 작업 없음");
+                return Err(anyhow::anyhow!(
+                    "작업 종료로 serve 중단: 실행 중인 작업 없음"
+                ));
+            }
+        };
+        let reason = match outcome {
+            Ok(()) => "작업이 반환됨".to_string(),
+            Err(err) => format!("{err:#}"),
+        };
 
-                // 2. 필수 작업은 중단, 선택 작업은 알림 후 계속
-                if matches!(name, "admin" | "hooks") {
-                    eprintln!("[cm] 작업 종료: {name}: {reason}");
-                    return Err(anyhow::anyhow!("작업 종료로 serve 중단: {name}: {reason}"));
-                }
-                notify(&format!("{name} 종료 (serve 계속): {reason}"));
-            }
-            gateway_exit = async {
-                match gateway_exit_rx.as_mut() {
-                    Some(receiver) => receiver.await,
-                    None => std::future::pending::<Result<String, oneshot::error::RecvError>>().await,
-                }
-            } => {
-                gateway_exit_rx = None;
-                let reason = gateway_exit.unwrap_or_else(|_| "스레드 비정상 종료".to_string());
-                notify(&format!("게이트웨이 종료 (serve 계속): {reason}"));
-            }
+        // 2. 필수 작업은 중단, 선택 작업은 알림 후 계속
+        if matches!(name, "front" | "hooks") {
+            eprintln!("[cm] 작업 종료: {name}: {reason}");
+            return Err(anyhow::anyhow!("작업 종료로 serve 중단: {name}: {reason}"));
         }
+        notify(&format!("{name} 종료 (serve 계속): {reason}"));
     }
 }
 
@@ -563,9 +563,9 @@ mod tests {
         drop(busy);
     }
 
-    // 2. 필수·선택 포트 구분 --------------------------------------------------
+    // 2. 점유된 이전 주소 생략 ------------------------------------------------
     #[test]
-    fn bind_planned_listeners_rejects_busy_hooks_and_skips_busy_optional_ports() {
+    fn bind_planned_listeners_skips_busy_old_addresses() {
         // 1. 모두 비어 있음
         let config = build_test_config("serve-ports");
         let bound = bind_planned_listeners(&config).expect("빈 포트 통과");
@@ -574,15 +574,12 @@ mod tests {
         assert!(bound.gateway.is_some());
         drop(bound);
 
-        // 2. 훅 포트 점유는 중단
+        // 2. 훅 포트 점유는 생략
         let hooks_busy = TcpListener::bind(("127.0.0.1", config.ports.hooks)).expect("포트 점유");
-        let err = bind_planned_listeners(&config).expect_err("점유 훅 포트 거부");
-        let message = format!("{err:#}");
-        assert!(message.contains("hooks"), "{message}");
-        assert!(
-            message.contains(&config.ports.hooks.to_string()),
-            "{message}"
-        );
+        let bound = bind_planned_listeners(&config).expect("훅 생략 후 통과");
+        assert!(bound.hooks.is_none());
+        assert!(bound.gateway.is_some());
+        drop(bound);
         drop(hooks_busy);
 
         // 3. OTLP 포트 점유는 생략
@@ -628,9 +625,7 @@ mod tests {
     async fn supervise_ends_on_hooks_error() {
         let mut tasks: JoinSet<(&'static str, anyhow::Result<()>)> = JoinSet::new();
         tasks.spawn(async { ("hooks", Err(anyhow::anyhow!("훅 바인드 실패"))) });
-        let err = supervise(tasks, None, |_| {})
-            .await
-            .expect_err("훅 오류로 종료");
+        let err = supervise(tasks, |_| {}).await.expect_err("훅 오류로 종료");
         let message = format!("{err:#}");
         assert!(message.contains("hooks"), "{message}");
         assert!(message.contains("훅 바인드 실패"), "{message}");
@@ -648,7 +643,7 @@ mod tests {
         });
         let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&notices);
-        let supervised = supervise(tasks, None, move |text| {
+        let supervised = supervise(tasks, move |text| {
             sink.lock().expect("알림 잠금").push(text.to_string());
         });
         tokio::pin!(supervised);
@@ -670,30 +665,34 @@ mod tests {
         assert!(format!("{err:#}").contains("훅 종료"));
     }
 
-    // 6. 게이트웨이 종료 알림 -------------------------------------------------
+    // 6. 이전 중계 주소 종료 알림과 앞단 종료 중단 ----------------------------
     #[tokio::test]
-    async fn supervise_ignores_gateway_exit_but_notifies() {
+    async fn supervise_notifies_old_gateway_exit_and_ends_on_front_exit() {
+        // 1. 이전 중계 주소 종료 (앞단은 계속)
+        let (release_tx, release_rx) = oneshot::channel::<()>();
         let mut tasks: JoinSet<(&'static str, anyhow::Result<()>)> = JoinSet::new();
-        tasks.spawn(async {
-            std::future::pending::<()>().await;
-            ("hooks", Ok(()))
+        tasks.spawn(async { ("gateway", Err(anyhow::anyhow!("업스트림 형식 오류"))) });
+        tasks.spawn(async move {
+            let _ = release_rx.await;
+            ("front", Ok(()))
         });
-        let (gateway_tx, gateway_rx) = oneshot::channel::<String>();
-        gateway_tx
-            .send("업스트림 형식 오류".to_string())
-            .expect("게이트웨이 종료 신호");
         let notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&notices);
-        let supervised = supervise(tasks, Some(gateway_rx), move |text| {
+        let supervised = supervise(tasks, move |text| {
             sink.lock().expect("알림 잠금").push(text.to_string());
         });
         tokio::pin!(supervised);
         let waited = tokio::time::timeout(Duration::from_millis(200), &mut supervised).await;
-        assert!(waited.is_err(), "게이트웨이 종료로 serve 가 끝나면 안 됨");
-        let recorded = notices.lock().expect("알림 잠금");
+        assert!(waited.is_err(), "이전 주소 종료로 serve 가 끝나면 안 됨");
+        let recorded = notices.lock().expect("알림 잠금").clone();
         assert_eq!(recorded.len(), 1);
-        assert!(recorded[0].contains("게이트웨이"), "{recorded:?}");
+        assert!(recorded[0].contains("gateway"), "{recorded:?}");
         assert!(recorded[0].contains("업스트림 형식 오류"), "{recorded:?}");
+
+        // 2. 앞단 종료는 중단
+        release_tx.send(()).expect("앞단 종료 신호");
+        let err = supervised.await.expect_err("앞단 종료로 중단");
+        assert!(format!("{err:#}").contains("front"));
     }
 
     // 7. panic 종료 -----------------------------------------------------------
@@ -701,9 +700,7 @@ mod tests {
     async fn supervise_treats_panic_as_fatal() {
         let mut tasks: JoinSet<(&'static str, anyhow::Result<()>)> = JoinSet::new();
         tasks.spawn(async { panic!("의도한 panic") });
-        let err = supervise(tasks, None, |_| {})
-            .await
-            .expect_err("panic 으로 중단");
+        let err = supervise(tasks, |_| {}).await.expect_err("panic 으로 중단");
         assert!(format!("{err:#}").contains("panic"));
     }
 

@@ -258,25 +258,25 @@ fn render_status_header(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 name: "admin".to_string(),
                 port: state.config.ports.admin,
                 enabled: true,
-                listening: false,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "otlp".to_string(),
                 port: state.config.ports.otlp,
                 enabled: true,
-                listening: false,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "gateway".to_string(),
                 port: state.config.ports.gateway,
                 enabled: state.config.gateway.enabled,
-                listening: false,
+                ..PortStatus::default()
             },
             PortStatus {
                 name: "hooks".to_string(),
                 port: state.config.ports.hooks,
                 enabled: state.config.hooks.enabled,
-                listening: false,
+                ..PortStatus::default()
             },
         ],
     };

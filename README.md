@@ -16,7 +16,7 @@
     - Everything is stored as metadata only: names, counts, durations, token counts, and guard labels; never prompt text, command text, file contents, or auth headers.
 4. **Highlights**
     - One binary with a bundled SQLite (WAL); no Node, Python, or database server.
-    - Four localhost ports (`127.0.0.1` only): admin `47330`, OTLP `47331`, gateway `47332` (on by default), hooks `47333`.
+    - One localhost port (`127.0.0.1` only), `47330`, for the admin API, telemetry, the model gateway under `/anthropic` (on by default), and the status line; `47331`, `47332`, and `47333` still answer as old addresses.
     - Fail-closed hook chain: when the guard cannot answer, the call is denied.
     - Hot paths (hook chain, intake, indexing, dashboard) spawn no child process; the only spawns are the one-time detached `serve` launch when the exe runs with no command and one small heartbeat child of `serve` while `power.keep_awake` is on.
 5. **Documents**
@@ -82,7 +82,7 @@ claude-monitor
     - `serve` runs every enabled port and background job in the foreground (for Task Scheduler or debugging) and writes a new admin token on every start.
     - `tui` opens the dashboard without starting a server; stored data stays browsable, while status, reindex, and report generation need a running `serve`.
     - `start` makes sure a detached `serve` is running and exits without opening the dashboard.
-    - Admin and hooks (when `hooks.enabled`) are required ports and `serve` exits with an error when one is taken; OTLP and gateway are optional and `serve` runs without one that cannot bind, after a warning.
+    - The admin port is required and `serve` exits with an error when it is taken; the old addresses (OTLP, gateway, hooks) are optional and `serve` runs without one that cannot bind, after a warning.
 
 ```bat
 claude-monitor serve
@@ -104,7 +104,7 @@ claude-monitor start
   "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
   "OTEL_LOGS_EXPORTER": "otlp",
   "OTEL_METRICS_EXPORTER": "otlp",
-  "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:47331",
+  "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:47330",
   "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"
 }
 ```
@@ -125,29 +125,29 @@ claude-monitor start
 ```
 
 4. **Gateway routing (optional)**
-    - The gateway is on by default, so `serve` already takes port `47332` and relays to `gateway.upstream`; no `config.toml` change is needed.
+    - The gateway is on by default, so `serve` already relays everything under `/anthropic` on port `47330` to `gateway.upstream`, with that prefix cut off; no `config.toml` change is needed.
     - To measure Claude Code's own API traffic, add these keys to the `env` block; through a custom base URL, background tasks use the main model, so `ANTHROPIC_DEFAULT_HAIKU_MODEL` pins the small model.
-    - With `ANTHROPIC_BASE_URL` pointing at a stopped gateway, or at one turned off with `[gateway] enabled = false`, API calls fail to connect, and `doctor` reports `fail` for the turned-off case.
+    - With `ANTHROPIC_BASE_URL` pointing at a stopped gateway, or at one turned off with `[gateway] enabled = false`, API calls fail, and `doctor` reports `fail` for the turned-off case and for a base URL on `47330` without `/anthropic`.
 
 ```json
 "env": {
-  "ANTHROPIC_BASE_URL": "http://127.0.0.1:47332",
+  "ANTHROPIC_BASE_URL": "http://127.0.0.1:47330/anthropic",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<haiku model id>"
 }
 ```
 
-5. **Hook chain (optional, needs a guard)**
-    - Read Hook Chain first: once registered with `onFailure: "block"`, every Bash call is blocked while `serve` is down.
-    - In `hooks.PreToolUse`, replace the `^Bash$` entry that points at `/hook/pretool-guard` with this entry, and keep `onFailure` at `block` and `timeout` at `10`.
-    - Do not leave the old guard entry beside it: hooks run in parallel, so a guard denial beats the rewrite, and `doctor` warns about the pair.
+5. **Bash guard (optional, needs a guard)**
+    - Register your guard server directly in `hooks.PreToolUse` with this entry (`hooks.relay_target` plus `/hook/pretool-guard`), and keep `onFailure` at `block` and `timeout` at `10`.
+    - The hook chain on port `47333` (see Hook Chain) is an old address: registered sessions keep working, but every Bash call is blocked while `serve` is down, and `doctor` warns about the registration.
+    - Do not register both: each Bash call would run the guard twice, and `doctor` warns about the pair.
     - When `settings.json` has an `allowedHttpHookUrls` list, add the URL entry below; without it the hook does not run, and `doctor` reports `fail` (an empty list blocks every HTTP hook; no list at all means no restriction).
 
 ```json
-{"matcher":"^Bash$","hooks":[{"type":"http","url":"http://127.0.0.1:47333/hook/pretool-chain","timeout":10,"onFailure":"block"}]}
+{"matcher":"^Bash$","hooks":[{"type":"http","url":"http://127.0.0.1:47321/hook/pretool-guard","timeout":10,"onFailure":"block"}]}
 ```
 
 ```json
-"allowedHttpHookUrls": ["http://127.0.0.1:47333/hook/*"]
+"allowedHttpHookUrls": ["http://127.0.0.1:47321/hook/*"]
 ```
 
 ### 4. Check
@@ -155,7 +155,7 @@ claude-monitor start
 1. **Doctor**
     - `doctor` prints each finding as `[level] topic: message`, with a `->` fix line when there is one.
     - It checks the data directory, database, ports, relay target, hook registration, allowed URL, telemetry, gateway, and projects directory; it exits with code 1 only when a finding is `fail`.
-    - Aim for no `fail` or `warn` lines; without a guard or the hook chain, the `relay-target` and `hook-registration` warnings are expected.
+    - Aim for no `fail` or `warn` lines; without a guard, the `relay-target` and `hook-registration` warnings are expected, and a setting that still names `47331`, `47332`, or `47333` gives a warning with the new address.
     - It reports `fail` when `pretool-chain` is registered but the hooks port does not answer `/health` (or `hooks.enabled` is false), because every Bash call would be blocked.
 2. **Status**
     - `status` prints the admin `/api/status` JSON: version, pid, uptime, data directory, port state, and live counters.
@@ -194,9 +194,9 @@ Register-ScheduledTask -TaskName claude-monitor -Action $action -Trigger $trigge
 ```
 
 2. **Supervision**
-    - When the admin or hooks server ends or panics, the whole process exits with a non-zero code, so the scheduler restarts it instead of leaving a half-working `serve`.
-    - When OTLP, the indexer, the report scheduler, or the gateway ends, `serve` prints a warning, sends a warn notice to the dashboard, and keeps running.
-    - A second `serve` that finds admin or hooks taken exits with an error and leaves the running instance's token alone.
+    - When the server of the admin port or the hooks server ends or panics, the whole process exits with a non-zero code, so the scheduler restarts it instead of leaving a half-working `serve`.
+    - When the indexer, the report scheduler, or the old OTLP or gateway address ends, `serve` prints a warning, sends a warn notice to the dashboard, and keeps running.
+    - A second `serve` that finds the admin port taken exits with an error and leaves the running instance's token alone.
 3. **Stop**
     - Remove the `pretool-chain` entry from `settings.json` first, or every Bash call is blocked while `serve` is down.
     - Stop a task-run `serve` with `Stop-ScheduledTask -TaskName claude-monitor`; stop a detached one with `Stop-Process -Name claude-monitor`, which also closes an open dashboard; `Ctrl+C` ends a foreground `serve`.
@@ -216,7 +216,8 @@ cargo uninstall claude-monitor
 1. **(no command)**
     - Makes sure a detached `serve` is running, then opens the dashboard.
 2. **serve**
-    - Runs the resident server: admin, OTLP, hooks, gateway, transcript indexer, and report scheduler.
+    - Runs the resident server: admin, OTLP, gateway, and status line on one port, the old addresses, the transcript indexer, and the report scheduler.
+    - On Windows it sets its own priority to Normal, so a start from a low-priority shell does not slow the gateway.
 3. **start**
     - Makes sure a detached `serve` is running and exits without opening the dashboard.
 4. **tui**
@@ -329,7 +330,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs` must be at least 1; `power.gap_threshold_secs` must be at least 15, so the 5-second monitor tick and its jitter never count as a standby gap.
     - A `[pricing.models]` entry needs `input` and `output`, and every rate must be a finite number of at least 0; a key that is empty after trimming and removing a leading `claude-` is rejected.
 3. **Keys and defaults**
-    - `gateway.enabled` defaults to `true`; `false` leaves port `47332` untouched.
+    - `gateway.enabled` defaults to `true`; with `false`, `/anthropic` answers `503` and port `47332` is left untouched.
     - `gateway.upstream_timeout_secs` limits the wait for upstream response headers (`504` on timeout); a streamed body has no deadline after the headers arrive.
     - `gateway.cache_breakpoint` (default `false`) adds one `cache_control` breakpoint after the `CLAUDE.md` block of a subagent request, so a new agent of the same type can read that block from the prompt cache; `POST /api/breakpoint` changes it without a restart.
     - `hooks.rewrite_notice` (default `true`) adds the `[cm]` rewrite note to the hook's `additionalContext`; `false` keeps only the guard's own context.
@@ -423,7 +424,7 @@ gap_threshold_secs = 60
     - Every port listens on `127.0.0.1` only.
     - The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`; any other `Host` gets `403`, and a request with an `Origin` or `Sec-Fetch-Site` header gets `403`, which blocks browser-originated requests.
 2. **Admin 47330 (GET, no token)**
-    - `GET /health` returns `ok`; `GET /api/status` returns the status JSON.
+    - `GET /health` returns `ok`; `GET /api/status` returns the status JSON: `paths` lists what this port serves, and each row of `ports` has `hits` and `last_hit` (requests since the start and the UTC time of the newest, `/health` not counted), which show whether an old address is still in use.
     - `GET /api/overview`, `tools`, `hooks`, `models`, `projects`, `gateway`, `cache-breaks`, and `minutes` return aggregates; `?hours=` sets the window (default 24, clamped to 1-720).
     - `GET /api/model-stats` and `GET /api/agent-stats` return one row per model and per agent type (the label before `#`, `main` for the main thread); `?hours=` works as above.
     - `GET /api/limits` returns the newest status line snapshot and the window's history (at most 100 rows, oldest first); `GET /api/ratelimit` returns the gateway's rate limit snapshots (at most 100 rows, newest first).
@@ -437,12 +438,13 @@ gap_threshold_secs = 60
     - `POST /api/report?date=YYYY-MM-DD` or `?week=YYYY-Www` generates and stores a daily or weekly report (default: yesterday's daily); `lang=ko` or `lang=en` overrides `[report] language` for that request (another value returns `400`).
     - Every `POST` needs the token in the header `x-cm-token`; a missing or wrong token returns `401`.
     - The token is 32 random bytes from the OS, written as hex to `admin.token` in the data directory, and regenerated on every `serve` start.
-4. **OTLP 47331**
+4. **OTLP 47330 (old address 47331)**
     - `POST /v1/logs`, `/v1/metrics`, and `/v1/traces`; `http/json` and `http/protobuf` only (another content type gets `415`), `gzip` accepted, body limit 16 MiB also after inflating, `400` for a malformed body.
     - Logs map three events (`api_request`, `tool_result`, `hook_execution_complete`) to rows and six more (`compaction`, `subagent_completed`, `api_error`, `api_retries_exhausted`, `tool_decision`, `permission_mode_changed`) to the event table; metrics (`claude_code.*`) become per-skill, MCP server, plugin, agent, and model points; traces are only counted.
     - A resent batch is not counted twice; the attributes `user.*` and `organization.*` and all prompt or response texts are never stored.
     - The mapping was checked against a live capture from Claude Code 2.1.328 (`tests/fixtures/otlp-live/`); metric attribution needs `OTEL_METRICS_EXPORTER=otlp`.
-5. **Gateway 47332**
+5. **Gateway 47330 `/anthropic` (old address 47332)**
+    - `/anthropic/<path>` goes to `<gateway.upstream>/<path>`; on the old address every path is relayed without a prefix.
     - On by default (`gateway.enabled = true`); a transparent proxy to the Anthropic API (`gateway.upstream`, HTTPS only).
     - It measures first byte, first token, total time, status, and token usage (with the 5-minute and 1-hour cache write split) for `POST /v1/messages`; every other path is relayed untracked.
     - Request headers, including credentials, go to the upstream unchanged except hop-by-hop headers and `host`; none are stored.
@@ -452,8 +454,8 @@ gap_threshold_secs = 60
     - A warn notice reports a session whose median wait from the end of a response stream to the first tool decision passes 300 ms over its last 30 tool turns, at most once an hour per session; it needs the OTLP logs, and waits for a person's approval do not count.
     - It stores the `anthropic-ratelimit-*` and `retry-after` response headers, and a `429` even without them, as rate limit snapshots.
     - Behind a corporate proxy, `serve` reads `HTTPS_PROXY` (or `https_proxy`) and `NO_PROXY` (or `no_proxy`) once at start; only an `http://` proxy address is supported (see Limitations).
-6. **Hooks 47333**
-    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/statusline`, and `GET /health`; 16 MiB per request.
+6. **Status line 47330 and hooks 47333 (old address)**
+    - Port `47330` takes `POST /hook/statusline`; the old address takes it too, with `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, and `GET /health`; 16 MiB per request.
     - `relay/{route}` (`a-z`, `0-9`, `-`) forwards the request unchanged to `{hooks.relay_target}/hook/{route}` and returns the upstream status and body, recording the verdict, guard label, and duration; an unreachable upstream returns `502`.
     - `statusline` takes the metrics JSON that `claude-monitor statusline` extracted and stores a snapshot only when a value changed or at least 60 seconds passed since the previous snapshot of that session; it answers `{}`, and a body that is not a JSON object gets `400`.
 
@@ -489,7 +491,7 @@ gap_threshold_secs = 60
 2. **`doctor` warns about `relay-target`**
     - No guard answers `GET /health` at `hooks.relay_target`: start the guard, point `hooks.relay_target` at it, or leave the hook chain unregistered.
 3. **A port is in use**
-    - `serve` exits with an error when admin or hooks is taken, and skips OTLP or gateway with a warning; change `[ports]` in `config.toml` and restart.
+    - `serve` exits with an error when the admin port is taken, and skips an old address (OTLP, gateway, hooks) with a warning; change `[ports]` in `config.toml` and restart.
 4. **`otlp_batches` stays at 0**
     - Run `doctor` and fix the `telemetry` finding, then start a new Claude Code session; the receiver accepts `http/json` and `http/protobuf` only (`415` for another content type).
 5. **API calls fail after setting `ANTHROPIC_BASE_URL`**
@@ -517,7 +519,7 @@ gap_threshold_secs = 60
 4. **Guard dependency**
     - The chain needs an existing guard server at `hooks.relay_target`; without one every Bash call is denied.
 5. **Partial start**
-    - When the OTLP or gateway port cannot bind, `serve` runs without that server and only prints a warning, so check `doctor` and the start-up log; once running, the end of OTLP, the indexer, the report scheduler, or the gateway is only announced.
+    - When an old address cannot bind, `serve` runs without it and only prints a warning, so check `doctor` and the start-up log: a skipped hooks port blocks every Bash call of a session that still has `pretool-chain` registered; once running, the end of the indexer, the report scheduler, or the old OTLP or gateway address is only announced.
 6. **Cost estimate**
     - An unknown model counts as zero, and the table is a comparison aid, not a bill.
 7. **Admin reads**

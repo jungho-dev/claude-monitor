@@ -44,7 +44,7 @@ fn temp_data_dir(name: &str) -> PathBuf {
 }
 
 // 3. 합성 홈 복사 -------------------------------------------------------------
-// 고정 포트 48381-48383 을 설정 포트로 치환한 json 사본
+// 고정 포트 48380-48383 을 설정 포트로, 47321 을 진단용 중계 대상 포트로 치환한 json 사본
 fn render_fixture_home(name: &str, ports: &PortConfig) -> PathBuf {
     let target = temp_data_dir(&format!("home-{name}"));
     let mut pending: Vec<(PathBuf, PathBuf)> = vec![(fixture_home(name), target.clone())];
@@ -59,6 +59,8 @@ fn render_fixture_home(name: &str, ports: &PortConfig) -> PathBuf {
             } else if source_path.extension().is_some_and(|ext| ext == "json") {
                 let text = fs::read_to_string(&source_path).expect("json 읽기");
                 let rendered = text
+                    .replace("127.0.0.1:47321", "127.0.0.1:1")
+                    .replace("48380", &ports.admin.to_string())
                     .replace("48381", &ports.otlp.to_string())
                     .replace("48382", &ports.gateway.to_string())
                     .replace("48383", &ports.hooks.to_string());
@@ -422,9 +424,47 @@ fn inventory_url_targets_drop_userinfo_query_and_fragment() {
     assert_eq!(bare.target, "https://example.test");
 }
 
-// 15. 정상 등록 홈 진단 -------------------------------------------------------
+// 15. 새 주소 홈 진단 ---------------------------------------------------------
 #[test]
-fn doctor_registered_home_passes_settings_checks() {
+fn doctor_front_home_passes_settings_checks() {
+    // 1. 가드 직접 등록, 텔레메트리와 중계는 관리 포트
+    let data_dir = temp_data_dir("front");
+    let mut config = doctor_config("home_front", data_dir.clone(), None);
+    let _cleanup = (
+        TempDirGuard(data_dir.clone()),
+        TempDirGuard(config.claude_home.clone()),
+    );
+    let findings = run_doctor_checks(&config).expect("진단");
+    for topic in [
+        "hook-registration",
+        "http-allowlist",
+        "telemetry",
+        "gateway",
+    ] {
+        let rows = pick(&findings, topic);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].level, "ok", "{rows:?}");
+    }
+
+    // 2. 꺼진 중계
+    config.gateway.enabled = false;
+    let findings = run_doctor_checks(&config).expect("진단");
+    assert_eq!(pick(&findings, "gateway")[0].level, "fail");
+
+    // 3. /anthropic 을 빠뜨린 기본 URL
+    config.gateway.enabled = true;
+    let settings_path = config.claude_home.join("settings.json");
+    let text = fs::read_to_string(&settings_path).expect("설정 읽기");
+    fs::write(&settings_path, text.replace("/anthropic\"", "\"")).expect("설정 쓰기");
+    let findings = run_doctor_checks(&config).expect("진단");
+    let gateway = pick(&findings, "gateway");
+    assert_eq!(gateway[0].level, "fail");
+    assert!(gateway[0].fix_hint.contains("/anthropic"), "{gateway:?}");
+}
+
+// 15-1. 이전 주소 홈 진단 -----------------------------------------------------
+#[test]
+fn doctor_registered_home_warns_about_old_addresses() {
     let data_dir = temp_data_dir("registered");
     let config = doctor_config(
         "home_registered",
@@ -449,9 +489,12 @@ fn doctor_registered_home_passes_settings_checks() {
     );
     assert_eq!(pick(&findings, "port-gateway")[0].level, "warn");
     assert_eq!(pick(&findings, "relay-target")[0].level, "warn");
-    assert_eq!(pick(&findings, "hook-registration")[0].level, "ok");
+    for topic in ["hook-registration", "telemetry"] {
+        let rows = pick(&findings, topic);
+        assert_eq!(rows[0].level, "warn", "{rows:?}");
+        assert!(rows[0].message.contains("이전"), "{rows:?}");
+    }
     assert_eq!(pick(&findings, "http-allowlist")[0].level, "ok");
-    assert_eq!(pick(&findings, "telemetry")[0].level, "ok");
     assert_eq!(pick(&findings, "gateway")[0].level, "ok");
     assert!(
         pick(&findings, "gateway")[0]
@@ -472,28 +515,15 @@ fn doctor_legacy_home_prints_exact_settings_snippets() {
     );
     config.gateway.enabled = false;
     let findings = run_doctor_checks(&config).expect("진단");
-    let hooks_port = config.ports.hooks;
-    let otlp_port = config.ports.otlp;
-
-    let registration = pick(&findings, "hook-registration");
-    assert_eq!(registration[0].level, "warn");
-    assert!(registration[0].fix_hint.contains(&format!(
-        "{{\"matcher\":\"^Bash$\",\"hooks\":[{{\"type\":\"http\",\"url\":\"http://127.0.0.1:{hooks_port}/hook/pretool-chain\",\"timeout\":10,\"onFailure\":\"block\"}}]}}"
-    )));
-
-    let allowlist = pick(&findings, "http-allowlist");
-    assert_eq!(allowlist[0].level, "warn");
-    assert!(
-        allowlist[0]
-            .fix_hint
-            .contains(&format!("http://127.0.0.1:{hooks_port}/hook/*"))
-    );
+    let admin_port = config.ports.admin;
+    assert_eq!(pick(&findings, "hook-registration")[0].level, "ok");
+    assert_eq!(pick(&findings, "http-allowlist")[0].level, "ok");
 
     let telemetry = pick(&findings, "telemetry");
     assert_eq!(telemetry[0].level, "warn");
     assert!(!telemetry[0].message.contains("DISABLE_TELEMETRY"));
     assert!(telemetry[0].fix_hint.contains(&format!(
-        "\"env\": {{\"CLAUDE_CODE_ENABLE_TELEMETRY\":\"1\",\"OTEL_LOGS_EXPORTER\":\"otlp\",\"OTEL_EXPORTER_OTLP_ENDPOINT\":\"http://127.0.0.1:{otlp_port}\",\"OTEL_EXPORTER_OTLP_PROTOCOL\":\"http/json\"}}"
+        "\"env\": {{\"CLAUDE_CODE_ENABLE_TELEMETRY\":\"1\",\"OTEL_LOGS_EXPORTER\":\"otlp\",\"OTEL_EXPORTER_OTLP_ENDPOINT\":\"http://127.0.0.1:{admin_port}\",\"OTEL_EXPORTER_OTLP_PROTOCOL\":\"http/json\"}}"
     )));
 
     let gateway = pick(&findings, "gateway");
@@ -557,6 +587,13 @@ fn doctor_detects_listening_port_and_healthy_relay_target() {
         TempDirGuard(data_dir.clone()),
         TempDirGuard(config.claude_home.clone()),
     );
+    config.ports.admin = spawn_status_server(vec![PortStatus {
+        name: "hooks".to_string(),
+        port,
+        enabled: true,
+        listening: true,
+        ..PortStatus::default()
+    }]);
     config.hooks.relay_target = format!("http://127.0.0.1:{port}/");
     let findings = run_doctor_checks(&config).expect("진단");
     assert_eq!(pick(&findings, "port-hooks")[0].level, "ok");
@@ -601,7 +638,10 @@ fn doctor_fails_when_chain_registered_but_hooks_disabled() {
     config.hooks.enabled = false;
     let findings = run_doctor_checks(&config).expect("진단");
     let registration = pick(&findings, "hook-registration");
-    assert!(registration.iter().any(|finding| finding.level == "ok"));
+    assert_eq!(registration[0].level, "warn");
+    assert!(registration[0].fix_hint.contains(
+        "{\"matcher\":\"^Bash$\",\"hooks\":[{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/hook/pretool-guard\",\"timeout\":10,\"onFailure\":\"block\"}]}"
+    ));
     assert!(registration.iter().any(|finding| {
         finding.level == "fail"
             && finding.message.contains("훅 포트 미수신")
@@ -719,7 +759,7 @@ fn doctor_reports_foreign_owned_otlp_port() {
         name: "otlp".to_string(),
         port: otlp_port,
         enabled: true,
-        listening: false,
+        ..PortStatus::default()
     }]);
     let data_dir = temp_data_dir("foreign-otlp");
     let mut config = doctor_config("home_registered", data_dir.clone(), None);
@@ -749,6 +789,7 @@ fn doctor_accepts_cm_owned_otlp_port_and_flags_unverified_owner() {
         port: otlp_port,
         enabled: true,
         listening: true,
+        ..PortStatus::default()
     }]);
     let data_dir = temp_data_dir("cm-otlp");
     let mut config = doctor_config("home_registered", data_dir.clone(), None);

@@ -16,7 +16,7 @@
     - 메타데이터만 저장: 이름, 횟수, 소요 시간, 토큰 수, 가드 라벨이며 프롬프트 본문, 명령 본문, 파일 내용, 인증 헤더는 저장하지 않음
 4. **특징**
     - 내장 SQLite(WAL)를 쓰는 단일 실행 파일이며 Node, Python, 데이터베이스 서버가 필요 없음
-    - localhost 포트 4개(`127.0.0.1`만): 관리 `47330`, OTLP `47331`, 게이트웨이 `47332`(기본 켜짐), 훅 `47333`
+    - localhost 포트 하나(`127.0.0.1`만) `47330`에서 관리 API, 텔레메트리, `/anthropic` 아래의 모델 게이트웨이(기본 켜짐), 상태 줄을 모두 받으며, `47331`, `47332`, `47333`은 이전 주소로 계속 응답
     - fail-closed 훅 체인: 가드가 응답하지 못하면 호출을 거부
     - 핫 경로(훅 체인, 수집, 색인, 대시보드)에서는 자식 프로세스를 띄우지 않으며, 생성은 명령 없이 실행했을 때 한 번 일어나는 분리 `serve` 기동과 `power.keep_awake`가 켜진 동안 `serve`가 두는 작은 박동 자식 하나뿐
 5. **문서**
@@ -82,7 +82,7 @@ claude-monitor
     - `serve`는 켜진 모든 포트와 배경 작업을 포그라운드로 실행하며(작업 스케줄러나 디버깅용) 시작할 때마다 새 관리 토큰을 기록
     - `tui`는 서버를 띄우지 않고 대시보드만 열며, 저장된 데이터는 볼 수 있지만 상태, 재색인, 리포트 생성은 `serve`가 필요함
     - `start`는 분리된 `serve`가 떠 있도록 보장한 뒤 대시보드를 열지 않고 종료
-    - 관리와 훅(`hooks.enabled`일 때)은 필수 포트이며 하나라도 사용 중이면 `serve`는 오류로 종료하고, OTLP와 게이트웨이는 선택이라 바인딩에 실패하면 경고를 출력하고 그 서버만 빼고 실행
+    - 관리 포트는 필수이며 사용 중이면 `serve`는 오류로 종료하고, 이전 주소(OTLP, 게이트웨이, 훅)는 선택이라 바인딩에 실패하면 경고를 출력하고 그 주소만 빼고 실행
 
 ```bat
 claude-monitor serve
@@ -104,7 +104,7 @@ claude-monitor start
   "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
   "OTEL_LOGS_EXPORTER": "otlp",
   "OTEL_METRICS_EXPORTER": "otlp",
-  "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:47331",
+  "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:47330",
   "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json"
 }
 ```
@@ -125,29 +125,29 @@ claude-monitor start
 ```
 
 4. **게이트웨이 경유(선택)**
-    - 게이트웨이는 기본 켜짐이므로 `serve`가 이미 포트 `47332`를 잡고 `gateway.upstream`으로 중계하며, `config.toml`을 바꿀 필요 없음
+    - 게이트웨이는 기본 켜짐이므로 `serve`가 이미 포트 `47330`의 `/anthropic` 아래 요청을 접두사를 떼고 `gateway.upstream`으로 중계하며, `config.toml`을 바꿀 필요 없음
     - Claude Code 자신의 API 트래픽을 계측하려면 `env` 블록에 아래 키를 추가: 사용자 지정 기본 URL을 거치면 백그라운드 작업이 메인 모델을 쓰므로 `ANTHROPIC_DEFAULT_HAIKU_MODEL`로 작은 모델을 지정함
-    - `ANTHROPIC_BASE_URL`이 멈춘 게이트웨이나 `[gateway] enabled = false`로 끈 게이트웨이를 가리키면 API 호출이 연결에 실패하며, 끈 경우 `doctor`가 `fail`로 보고
+    - `ANTHROPIC_BASE_URL`이 멈춘 게이트웨이나 `[gateway] enabled = false`로 끈 게이트웨이를 가리키면 API 호출이 실패하며, 끈 경우와 `/anthropic` 없이 `47330`을 가리키는 경우 `doctor`가 `fail`로 보고
 
 ```json
 "env": {
-  "ANTHROPIC_BASE_URL": "http://127.0.0.1:47332",
+  "ANTHROPIC_BASE_URL": "http://127.0.0.1:47330/anthropic",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL": "<haiku 모델 ID>"
 }
 ```
 
-5. **훅 체인(선택, 가드 필요)**
-    - 먼저 훅 체인 절을 읽음: `onFailure: "block"`으로 등록하면 `serve`가 꺼진 동안 모든 Bash 호출이 막힘
-    - `hooks.PreToolUse`에서 `^Bash$` 항목 중 `/hook/pretool-guard`를 가리키는 것을 아래 항목으로 교체하고, `onFailure`는 `block`, `timeout`은 `10`을 유지
-    - 옛 가드 항목을 함께 두지 않음: 훅이 병렬로 실행되어 가드 거부가 재작성을 이기며, `doctor`가 그 조합을 경고함
+5. **Bash 가드(선택, 가드 필요)**
+    - `hooks.PreToolUse`에 아래 항목(`hooks.relay_target` 뒤에 `/hook/pretool-guard`)으로 가드 서버를 직접 등록하고, `onFailure`는 `block`, `timeout`은 `10`을 유지
+    - 포트 `47333`의 훅 체인(훅 체인 절 참고)은 이전 주소: 등록된 세션은 계속 동작하지만 `serve`가 꺼진 동안 모든 Bash 호출이 막히며, `doctor`가 그 등록을 경고함
+    - 둘을 함께 등록하지 않음: Bash 호출마다 가드가 두 번 실행되며, `doctor`가 그 조합을 경고함
     - `settings.json`에 `allowedHttpHookUrls` 목록이 있으면 아래 URL 항목을 추가: 없으면 훅이 실행되지 않으며 `doctor`가 `fail`로 보고(빈 목록은 모든 HTTP 훅을 막고, 목록 자체가 없으면 제한 없음)
 
 ```json
-{"matcher":"^Bash$","hooks":[{"type":"http","url":"http://127.0.0.1:47333/hook/pretool-chain","timeout":10,"onFailure":"block"}]}
+{"matcher":"^Bash$","hooks":[{"type":"http","url":"http://127.0.0.1:47321/hook/pretool-guard","timeout":10,"onFailure":"block"}]}
 ```
 
 ```json
-"allowedHttpHookUrls": ["http://127.0.0.1:47333/hook/*"]
+"allowedHttpHookUrls": ["http://127.0.0.1:47321/hook/*"]
 ```
 
 ### 4. 확인
@@ -155,7 +155,7 @@ claude-monitor start
 1. **doctor**
     - `doctor`는 항목마다 `[level] topic: message`를 출력하고 해결책이 있으면 `->` 줄을 붙임
     - 데이터 폴더, 데이터베이스, 포트, 중계 대상, 훅 등록, 허용 URL, 텔레메트리, 게이트웨이, projects 폴더를 점검하며, `fail` 항목이 있을 때만 종료 코드 1을 반환
-    - `fail`과 `warn` 항목이 없도록 맞추며, 가드나 훅 체인이 없으면 `relay-target`과 `hook-registration` 경고는 정상
+    - `fail`과 `warn` 항목이 없도록 맞추며, 가드가 없으면 `relay-target`과 `hook-registration` 경고는 정상이고, `47331`, `47332`, `47333`을 아직 가리키는 설정은 새 주소와 함께 경고로 나옴
     - `pretool-chain`이 등록돼 있는데 훅 포트가 `/health`에 응답하지 않으면(또는 `hooks.enabled`가 false이면) 모든 Bash 호출이 막히므로 `fail`로 보고
 2. **상태**
     - `status`는 관리 `/api/status` JSON을 출력: 버전, pid, 가동 시간, 데이터 폴더, 포트 상태, 실시간 카운터
@@ -194,9 +194,9 @@ Register-ScheduledTask -TaskName claude-monitor -Action $action -Trigger $trigge
 ```
 
 2. **감독**
-    - 관리나 훅 서버가 끝나거나 panic하면 프로세스 전체가 0 이 아닌 코드로 종료함. 반만 동작하는 `serve`가 남지 않고 작업 스케줄러가 다시 띄움
-    - OTLP, 색인기, 리포트 스케줄러, 게이트웨이가 끝나면 `serve`는 경고를 출력하고 대시보드에 warn 알림을 보낸 뒤 계속 실행
-    - 관리나 훅 포트가 이미 사용 중인 두 번째 `serve`는 오류로 종료하고 실행 중인 인스턴스의 토큰은 건드리지 않음
+    - 관리 포트의 서버나 훅 서버가 끝나거나 panic하면 프로세스 전체가 0 이 아닌 코드로 종료함. 반만 동작하는 `serve`가 남지 않고 작업 스케줄러가 다시 띄움
+    - 색인기, 리포트 스케줄러, 이전 OTLP·게이트웨이 주소가 끝나면 `serve`는 경고를 출력하고 대시보드에 warn 알림을 보낸 뒤 계속 실행
+    - 관리 포트가 이미 사용 중인 두 번째 `serve`는 오류로 종료하고 실행 중인 인스턴스의 토큰은 건드리지 않음
 3. **중지**
     - 먼저 `settings.json`에서 `pretool-chain` 항목을 제거함: 그렇지 않으면 `serve`가 꺼진 동안 모든 Bash 호출이 막힘
     - 작업으로 실행 중인 `serve`는 `Stop-ScheduledTask -TaskName claude-monitor`로, 분리 실행한 `serve`는 `Stop-Process -Name claude-monitor`로 멈추며 후자는 열려 있는 대시보드도 닫음. 포그라운드 `serve`는 `Ctrl+C`로 끝냄
@@ -216,7 +216,8 @@ cargo uninstall claude-monitor
 1. **(명령 없음)**
     - 분리된 `serve`가 떠 있도록 보장한 뒤 대시보드를 엶
 2. **serve**
-    - 상주 서버 실행: 관리, OTLP, 훅, 게이트웨이, 기록 색인기, 리포트 스케줄러
+    - 상주 서버 실행: 포트 하나로 받는 관리·OTLP·게이트웨이·상태 줄, 이전 주소, 기록 색인기, 리포트 스케줄러
+    - Windows에서는 자기 우선순위를 보통으로 맞추므로, 우선순위가 낮은 셸에서 띄워도 게이트웨이가 느려지지 않음
 3. **start**
     - 분리된 `serve`가 떠 있도록 보장한 뒤 대시보드 없이 종료
 4. **tui**
@@ -329,7 +330,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs`는 1 이상, `power.gap_threshold_secs`는 15 이상: 5초 감시 주기와 그 흔들림이 대기 구간으로 잡히지 않게 함
     - `[pricing.models]` 항목은 `input`과 `output`이 필요하고 모든 단가는 0 이상의 유한한 수여야 하며, 앞뒤 공백과 앞의 `claude-`를 제거하고 비면 그 키는 거부
 3. **키와 기본값**
-    - `gateway.enabled`의 기본은 `true`이며 `false`이면 포트 `47332`를 건드리지 않음
+    - `gateway.enabled`의 기본은 `true`이며 `false`이면 `/anthropic`이 `503`으로 답하고 포트 `47332`를 건드리지 않음
     - `gateway.upstream_timeout_secs`는 상류 응답 헤더를 기다리는 시간의 상한(시간 초과 시 `504`)이며, 헤더가 도착한 뒤 스트리밍 본문에는 기한이 없음
     - `gateway.cache_breakpoint`(기본 `false`)는 하위 에이전트 요청의 `CLAUDE.md` 블록 뒤에 `cache_control` 중단점 하나를 더해 같은 유형의 새 에이전트가 그 블록을 프롬프트 캐시에서 읽게 하며, `POST /api/breakpoint`로 재시작 없이 바꿈
     - `hooks.rewrite_notice`(기본 `true`)는 훅의 `additionalContext`에 `[cm]` 재작성 안내를 붙이며, `false`이면 가드 자신의 컨텍스트만 남김
@@ -423,7 +424,7 @@ gap_threshold_secs = 60
     - 모든 포트는 `127.0.0.1`에서만 수신
     - `Host` 헤더는 `127.0.0.1:<포트>`나 `localhost:<포트>`여야 하며 다르면 `403`이고, `Origin`이나 `Sec-Fetch-Site` 헤더가 있는 요청도 `403`이라 브라우저에서 온 요청을 막음
 2. **관리 47330(GET, 토큰 불필요)**
-    - `GET /health`는 `ok`, `GET /api/status`는 상태 JSON을 반환
+    - `GET /health`는 `ok`, `GET /api/status`는 상태 JSON을 반환: `paths`는 이 포트가 받는 경로이고, `ports`의 각 행에 있는 `hits`와 `last_hit`(시작 이후 요청 수와 최근 요청의 UTC 시각, `/health`는 세지 않음)로 이전 주소를 아직 쓰는지 알 수 있음
     - `GET /api/overview`, `tools`, `hooks`, `models`, `projects`, `gateway`, `cache-breaks`, `minutes`는 집계를 반환하며 `?hours=`로 구간을 정함(기본 24, 1~720으로 제한)
     - `GET /api/model-stats`와 `GET /api/agent-stats`는 모델별, 에이전트 유형별(`#` 앞 라벨, 메인 스레드는 `main`) 한 행씩 반환하며 `?hours=`도 같음
     - `GET /api/limits`는 최신 상태 줄 스냅샷과 구간의 이력(최대 100행, 오래된 순)을, `GET /api/ratelimit`은 게이트웨이의 rate limit 스냅샷(최대 100행, 최신순)을 반환
@@ -437,12 +438,13 @@ gap_threshold_secs = 60
     - `POST /api/report?date=YYYY-MM-DD` 또는 `?week=YYYY-Www`는 일일 또는 주간 리포트를 생성해 저장하며(기본은 어제 일일 리포트), `lang=ko`나 `lang=en`은 그 요청에 한해 `[report] language`를 대체(다른 값은 `400`)
     - 모든 `POST`는 헤더 `x-cm-token`에 토큰이 필요하며 없거나 틀리면 `401`
     - 토큰은 OS가 만든 무작위 32 byte를 hex로 데이터 폴더의 `admin.token`에 기록한 것이며 `serve`를 시작할 때마다 다시 만들어짐
-4. **OTLP 47331**
+4. **OTLP 47330(이전 주소 47331)**
     - `POST /v1/logs`, `/v1/metrics`, `/v1/traces`: `http/json`과 `http/protobuf`만 받고(다른 content type은 `415`), `gzip`을 받으며, 본문 상한은 풀고 난 뒤에도 16 MiB이고 형식이 잘못된 본문은 `400`
     - 로그는 세 이벤트(`api_request`, `tool_result`, `hook_execution_complete`)를 행으로, 다른 여섯 이벤트(`compaction`, `subagent_completed`, `api_error`, `api_retries_exhausted`, `tool_decision`, `permission_mode_changed`)를 이벤트 표로 매핑하고, 메트릭(`claude_code.*`)은 스킬, MCP 서버, 플러그인, 에이전트, 모델별 점이 되며 트레이스는 세기만 함
     - 다시 보낸 배치는 두 번 세지 않으며, `user.*`와 `organization.*` 속성과 프롬프트·응답 본문은 저장하지 않음
     - 매핑은 Claude Code 2.1.328의 실제 수집본(`tests/fixtures/otlp-live/`)으로 확인했으며, 메트릭 귀속에는 `OTEL_METRICS_EXPORTER=otlp`가 필요
-5. **게이트웨이 47332**
+5. **게이트웨이 47330 `/anthropic`(이전 주소 47332)**
+    - `/anthropic/<경로>`는 `<gateway.upstream>/<경로>`로 가며, 이전 주소는 접두사 없이 모든 경로를 중계
     - 기본 켜짐(`gateway.enabled = true`): Anthropic API(`gateway.upstream`, HTTPS만)로 가는 투명 프록시
     - `POST /v1/messages`의 첫 바이트, 첫 토큰, 전체 시간, 상태, 토큰 사용량(5분·1시간 캐시 쓰기 구분 포함)을 계측하며 다른 경로는 추적 없이 중계
     - 자격 증명을 포함한 요청 헤더는 hop-by-hop 헤더와 `host`를 빼고 그대로 상류로 가며 저장하지 않음
@@ -452,8 +454,8 @@ gap_threshold_secs = 60
     - 응답 스트림 끝에서 첫 도구 판정까지의 대기 중앙값이 세션의 최근 도구 차례 30건에서 300 ms를 넘으면 세션마다 한 시간에 최대 한 번 warn 알림을 보내며, OTLP 로그가 필요하고 사람의 승인 대기는 세지 않음
     - `anthropic-ratelimit-*`와 `retry-after` 응답 헤더, 그리고 헤더가 없어도 `429`를 rate limit 스냅샷으로 저장
     - 회사 프록시 뒤에서는 `serve`가 시작할 때 `HTTPS_PROXY`(또는 `https_proxy`)와 `NO_PROXY`(또는 `no_proxy`)를 한 번 읽으며, `http://` 프록시 주소만 지원(한계 참고)
-6. **훅 47333**
-    - `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `POST /hook/statusline`, `GET /health`이며 요청당 16 MiB
+6. **상태 줄 47330과 훅 47333(이전 주소)**
+    - 포트 `47330`은 `POST /hook/statusline`을 받고, 이전 주소는 그것과 `POST /hook/pretool-chain`, `POST /hook/relay/{route}`, `GET /health`를 받으며 요청당 16 MiB
     - `relay/{route}`(`a-z`, `0-9`, `-`)는 요청을 `{hooks.relay_target}/hook/{route}`로 그대로 전달하고 상류의 상태와 본문을 돌려주며 판정, 가드 라벨, 소요 시간을 기록하고, 상류에 닿지 못하면 `502`
     - `statusline`은 `claude-monitor statusline`이 뽑은 지표 JSON을 받아, 값이 바뀌었거나 그 세션의 이전 스냅샷 이후 60초 이상 지났을 때만 스냅샷을 저장하며 `{}`로 답하고, JSON 객체가 아닌 본문은 `400`
 
@@ -489,7 +491,7 @@ gap_threshold_secs = 60
 2. **`doctor`가 `relay-target`을 경고**
     - `hooks.relay_target`에서 `GET /health`에 응답하는 가드가 없음: 가드를 띄우거나, `hooks.relay_target`을 그 가드로 지정하거나, 훅 체인을 등록하지 않음
 3. **포트가 사용 중**
-    - 관리나 훅이 사용 중이면 `serve`가 오류로 종료하고, OTLP나 게이트웨이는 경고와 함께 건너뜀: `config.toml`의 `[ports]`를 바꾸고 재시작
+    - 관리 포트가 사용 중이면 `serve`가 오류로 종료하고, 이전 주소(OTLP, 게이트웨이, 훅)는 경고와 함께 건너뜀: `config.toml`의 `[ports]`를 바꾸고 재시작
 4. **`otlp_batches`가 0에서 늘지 않음**
     - `doctor`를 실행해 `telemetry` 항목을 해결한 뒤 새 Claude Code 세션을 시작: 수신기는 `http/json`과 `http/protobuf`만 받음(다른 content type은 `415`)
 5. **`ANTHROPIC_BASE_URL`을 지정한 뒤 API 호출이 실패**
@@ -517,7 +519,7 @@ gap_threshold_secs = 60
 4. **가드 의존**
     - 체인은 `hooks.relay_target`에 기존 가드 서버가 필요하며, 없으면 모든 Bash 호출이 거부됨
 5. **부분 기동**
-    - OTLP나 게이트웨이 포트를 바인딩하지 못하면 `serve`는 그 서버 없이 실행하고 경고만 출력하므로 `doctor`와 기동 로그를 확인함: 실행 중에 OTLP, 색인기, 리포트 스케줄러, 게이트웨이가 끝나도 알리기만 함
+    - 이전 주소를 바인딩하지 못하면 `serve`는 그 주소 없이 실행하고 경고만 출력하므로 `doctor`와 기동 로그를 확인함: 훅 포트를 건너뛰면 `pretool-chain`이 아직 등록된 세션의 모든 Bash 호출이 막히며, 실행 중에 색인기, 리포트 스케줄러, 이전 OTLP·게이트웨이 주소가 끝나도 알리기만 함
 6. **비용 추정**
     - 모르는 모델은 0으로 세며 표는 비교용 지표이지 청구서가 아님
 7. **관리 읽기**

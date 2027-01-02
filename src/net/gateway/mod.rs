@@ -7,7 +7,7 @@ mod proxy;
 mod ratelimit;
 mod tap;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tool_gap;
 
 pub use breakpoint::{BreakpointScope, BreakpointSwitch};
@@ -17,7 +17,7 @@ use crate::core::config::GatewayConfig;
 use crate::core::context::AppContext;
 use crate::core::model::{ApiRequestRow, DataSource, LiveEvent};
 use crate::net::common::{
-    BoxError, ResponseBody, json_response, serve_local_http, serve_local_listener, text_response,
+    BoxError, ResponseBody, bind_local_listener, json_response, serve_held_listener, text_response,
 };
 use anyhow::{Context, bail};
 use bytes::Bytes;
@@ -45,14 +45,16 @@ const MESSAGES_PATH: &str = "/v1/messages";
 const SESSION_HEADER: &str = "x-claude-code-session-id";
 const AGENT_HEADER: &str = "x-claude-code-agent-id";
 
+// 기록 키의 일련번호 (앞단과 이전 주소의 중계 상태가 함께 써서 같은 밀리초에도 겹치지 않음)
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 type UpstreamClient = Client<HttpsConnector<ProxyConnector>, Full<Bytes>>;
 
 // 1. 중계 상태 ----------------------------------------------------------------
-struct GatewayState {
+pub(crate) struct GatewayState {
     ctx: Arc<AppContext>,
     client: UpstreamClient,
     upstream_base: String,
-    request_counter: AtomicU64,
 }
 
 // 2. 요청 본문 탐침 형태 ------------------------------------------------------
@@ -64,27 +66,25 @@ struct MessagesProbe {
 
 // 3. 게이트웨이 서버 ----------------------------------------------------------
 pub async fn run_gateway_server(ctx: Arc<AppContext>) -> anyhow::Result<()> {
-    let port = ctx.config.ports.gateway;
-    let state = build_gateway_state(ctx)?;
-    serve_local_http(port, move |req| {
-        let state = Arc::clone(&state);
-        async move { proxy_request(state, req).await }
-    })
-    .await
+    let listener = bind_local_listener(ctx.config.ports.gateway)?;
+    run_gateway_server_on(ctx, listener).await
 }
 
-/// 선점한 std 리스너로 게이트웨이 서버 실행.
+/// 선점한 std 리스너로 게이트웨이 서버 실행 (이전 주소, 새 주소는 앞단의 `/anthropic`).
 pub async fn run_gateway_server_on(
     ctx: Arc<AppContext>,
     listener: std::net::TcpListener,
 ) -> anyhow::Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("게이트웨이 리스너 비차단 전환 실패")?;
-    let listener = tokio::net::TcpListener::from_std(listener)
-        .context("게이트웨이 리스너 런타임 등록 실패")?;
-    let state = build_gateway_state(ctx)?;
-    serve_local_listener(listener, move |req| {
+    serve_gateway(build_gateway_state(ctx)?, listener).await
+}
+
+pub(crate) async fn serve_gateway(
+    state: Arc<GatewayState>,
+    listener: std::net::TcpListener,
+) -> anyhow::Result<()> {
+    serve_held_listener(listener, move |req| {
+        let counters = &state.ctx.counters;
+        counters.gateway_hits.record_request(req.uri().path());
         let state = Arc::clone(&state);
         async move { proxy_request(state, req).await }
     })
@@ -92,7 +92,10 @@ pub async fn run_gateway_server_on(
 }
 
 // 4. 요청 중계 ----------------------------------------------------------------
-async fn proxy_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Response<ResponseBody> {
+pub(crate) async fn proxy_request(
+    state: Arc<GatewayState>,
+    req: Request<Incoming>,
+) -> Response<ResponseBody> {
     // 1. 요청 분해
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
@@ -170,7 +173,7 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Resp
         let request_key = format!(
             "gw:{}:{}",
             Utc::now().timestamp_millis(),
-            state.request_counter.fetch_add(1, Ordering::Relaxed)
+            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let row = ApiRequestRow {
             source: DataSource::Gateway,
@@ -357,7 +360,7 @@ pub fn validate_gateway_upstream(config: &GatewayConfig) -> anyhow::Result<Strin
 }
 
 // 7. 중계 상태 구성 -----------------------------------------------------------
-fn build_gateway_state(ctx: Arc<AppContext>) -> anyhow::Result<Arc<GatewayState>> {
+pub(crate) fn build_gateway_state(ctx: Arc<AppContext>) -> anyhow::Result<Arc<GatewayState>> {
     // 프록시 설정은 환경변수만 사용 (자격 증명은 출력하지 않고 프록시 호스트만 알림)
     let proxy_settings = read_proxy_settings(|name| std::env::var(name).ok());
     match &proxy_settings.proxy {
@@ -404,7 +407,6 @@ fn build_gateway_state_with_proxy(
         ctx,
         client,
         upstream_base,
-        request_counter: AtomicU64::new(0),
     }))
 }
 

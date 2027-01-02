@@ -6,14 +6,14 @@
 # data_dir = "C:/Users/<user>/.config/claude-monitor"
 # claude_home = "C:/Users/<user>/.claude"
 
-# Ports (bound to 127.0.0.1 only)
+# Ports (bound to 127.0.0.1 only): admin serves everything (admin, /v1/* telemetry, /anthropic model proxy, /hook/statusline); otlp, gateway, and hooks are old addresses that still answer
 [ports]
 admin = 47330
 otlp = 47331
 gateway = 47332
 hooks = 47333
 
-# API gateway (use with ANTHROPIC_BASE_URL=http://127.0.0.1:47332)
+# API gateway (use with ANTHROPIC_BASE_URL=http://127.0.0.1:47330/anthropic)
 [gateway]
 enabled = true
 upstream = "https://api.anthropic.com"

@@ -29,7 +29,7 @@ use rusqlite::params;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -51,8 +51,8 @@ data: {\"type\":\"message_stop\"}\n\
 \n";
 
 // 1. 조각 본문 ----------------------------------------------------------------
-struct ChunkBody {
-    chunks: VecDeque<Bytes>,
+pub(crate) struct ChunkBody {
+    pub(crate) chunks: VecDeque<Bytes>,
 }
 
 impl Body for ChunkBody {
@@ -761,7 +761,30 @@ impl Drop for MockGateway {
     }
 }
 
-// 15-1. 가짜 상류를 둔 게이트웨이 ---------------------------------------------
+// 15-1. 평문 상류를 허용한 중계 상태 ------------------------------------------
+pub(crate) fn build_plain_gateway_state(
+    ctx: Arc<AppContext>,
+    upstream_port: u16,
+) -> Arc<GatewayState> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut http_connector = HttpConnector::new();
+    http_connector.enforce_http(false);
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(ProxyConnector::new(
+            http_connector,
+            read_proxy_settings(|_| None),
+        ));
+    Arc::new(GatewayState {
+        ctx,
+        client: Client::builder(TokioExecutor::new()).build(connector),
+        upstream_base: format!("http://127.0.0.1:{upstream_port}"),
+    })
+}
+
+// 15-2. 가짜 상류를 둔 게이트웨이 ---------------------------------------------
 // - 상류는 statuses 를 차례로 응답하고 다 쓰면 200
 async fn start_mock_gateway(label: &str, enabled: bool, statuses: &[u16]) -> MockGateway {
     // 1. 받은 요청을 보관하는 상류
@@ -795,23 +818,7 @@ async fn start_mock_gateway(label: &str, enabled: bool, statuses: &[u16]) -> Moc
     config.gateway.cache_breakpoint = enabled;
     let cleanup = TempDirGuard(config.data_dir.clone());
     let ctx = build_test_context(config);
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut http_connector = HttpConnector::new();
-    http_connector.enforce_http(false);
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .wrap_connector(ProxyConnector::new(
-            http_connector,
-            read_proxy_settings(|_| None),
-        ));
-    let state = Arc::new(GatewayState {
-        ctx: Arc::clone(&ctx),
-        client: Client::builder(TokioExecutor::new()).build(connector),
-        upstream_base: format!("http://127.0.0.1:{upstream_port}"),
-        request_counter: AtomicU64::new(0),
-    });
+    let state = build_plain_gateway_state(Arc::clone(&ctx), upstream_port);
 
     // 3. 중계 서버
     let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")

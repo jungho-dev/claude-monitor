@@ -69,7 +69,7 @@ fn check_storage(config: &AppConfig, findings: &mut Vec<DoctorFinding>) {
 }
 // 3. 포트 점검 ----------------------------------------------------------------
 fn check_ports(config: &AppConfig, findings: &mut Vec<DoctorFinding>) {
-  // 관리 서버 상태 (OTLP·게이트웨이 소유 확인용, 필요할 때 한 번만 조회)
+  // 관리 서버 상태 (이전 주소의 소유 확인용, 필요할 때 한 번만 조회)
   let mut serve_status: Option<Option<StatusSnapshot>> = None;
   for (name, port, enabled) in config.planned_ports() {
     if !enabled {
@@ -78,8 +78,8 @@ fn check_ports(config: &AppConfig, findings: &mut Vec<DoctorFinding>) {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listening = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
 
-    // 선택 서버는 수신 중이어도 cm 소유 여부 확인
-    if listening && matches!(name, "otlp" | "gateway") {
+    // 이전 주소는 수신 중이어도 cm 소유 여부 확인
+    if listening && name != "admin" {
       let status = serve_status.get_or_insert_with(|| fetch_status_blocking(config.ports.admin).ok());
       let cm_owned = status.as_ref().map(|snapshot| snapshot.ports.iter().any(|row| row.name == name && row.listening));
       let (level, message, hint) = match cm_owned {
@@ -145,31 +145,41 @@ fn read_watched_env(config: &AppConfig) -> HashMap<String, String> {
 }
 // 6. 훅 등록·허용 URL 점검 ----------------------------------------------------
 fn check_hook_registration(config: &AppConfig, inventory: &Inventory, findings: &mut Vec<DoctorFinding>) {
-  // 1. cm 훅 등록 여부
+  // 1. Bash 가드 등록 (훅 서버 직접이 정상, cm 훅 포트는 이전 주소)
   let hooks_port = config.ports.hooks;
+  let hook_server = config.hooks.relay_target.trim_end_matches('/');
+  let guard_url = format!("{hook_server}/hook/pretool-guard");
+  let guard_registered = inventory.hooks.iter().any(|hook| hook.hook_type == "http" && hook.event == "PreToolUse" && hook.matcher.contains("Bash") && hook.target.replace("//localhost:", "//127.0.0.1:") == guard_url.replace("//localhost:", "//127.0.0.1:"));
   let prefixes = [format!("http://127.0.0.1:{hooks_port}/"), format!("http://localhost:{hooks_port}/")];
   let cm_hooks: Vec<&HookEntry> = inventory.hooks.iter().filter(|hook| hook.hook_type == "http" && prefixes.iter().any(|prefix| hook.target.starts_with(prefix))).collect();
-  if cm_hooks.is_empty() {
-    let snippet = format!("{{\"matcher\":\"^Bash$\",\"hooks\":[{{\"type\":\"http\",\"url\":\"http://127.0.0.1:{hooks_port}/hook/pretool-chain\",\"timeout\":10,\"onFailure\":\"block\"}}]}}");
+  if guard_registered {
+    findings.push(DoctorFinding { level: "ok".to_string(), topic: "hook-registration".to_string(), message: format!("Bash 가드 등록됨 ({guard_url})"), fix_hint: String::new() });
+  }
+  let snippet = format!("{{\"matcher\":\"^Bash$\",\"hooks\":[{{\"type\":\"http\",\"url\":\"{guard_url}\",\"timeout\":10,\"onFailure\":\"block\"}}]}}");
+  if !cm_hooks.is_empty() {
     findings.push(DoctorFinding {
       level: "warn".to_string(),
       topic: "hook-registration".to_string(),
-      message: format!("settings.json · 플러그인 hooks.json 에 cm 훅 포트 {hooks_port} 등록 없음"),
-      fix_hint: format!("settings.json hooks.PreToolUse 에서 ^Bash$ 항목 ({}/hook/pretool-guard) 을 다음 항목으로 교체 (onFailure block, timeout 10 유지): {snippet}", config.hooks.relay_target.trim_end_matches('/')),
+      message: format!("이전 훅 주소 {hooks_port} 등록 {}건 (훅 서버에 직접 등록 필요)", cm_hooks.len()),
+      fix_hint: if guard_registered { format!("포트 {hooks_port} 를 가리키는 훅 항목 제거") } else { format!("포트 {hooks_port} 를 가리키는 PreToolUse ^Bash$ 항목을 다음 항목으로 교체: {snippet}") },
     });
   }
-  else {
-    findings.push(DoctorFinding { level: "ok".to_string(), topic: "hook-registration".to_string(), message: format!("cm 훅 등록 {}건 (포트 {hooks_port})", cm_hooks.len()), fix_hint: String::new() });
-  }
-  // 2. 기존 가드 직접 등록 잔존 (병렬 실행 시 재작성이 거부에 짐)
-  let chain_registered = cm_hooks.iter().any(|hook| hook.event == "PreToolUse" && hook.target.ends_with("/hook/pretool-chain"));
-  let legacy_left = inventory.hooks.iter().any(|hook| hook.event == "PreToolUse" && hook.matcher.contains("Bash") && hook.target.ends_with("/hook/pretool-guard"));
-  if chain_registered && legacy_left {
+  else if !guard_registered {
     findings.push(DoctorFinding {
       level: "warn".to_string(),
       topic: "hook-registration".to_string(),
-      message: "Bash 에 pretool-chain 과 pretool-guard 직접 등록이 함께 있음 (병렬 실행이라 가드 거부가 재작성을 이김)".to_string(),
-      fix_hint: "PreToolUse ^Bash$ 의 pretool-guard 항목 제거".to_string(),
+      message: format!("settings.json · 플러그인 hooks.json 에 Bash 가드 등록 없음 ({guard_url})"),
+      fix_hint: format!("settings.json hooks.PreToolUse 에 다음 항목 추가: {snippet}"),
+    });
+  }
+  // 2. 이전 체인과 가드 함께 등록 (한 호출을 두 번 검사)
+  let chain_registered = cm_hooks.iter().any(|hook| hook.event == "PreToolUse" && hook.target.ends_with("/hook/pretool-chain"));
+  if chain_registered && guard_registered {
+    findings.push(DoctorFinding {
+      level: "warn".to_string(),
+      topic: "hook-registration".to_string(),
+      message: "Bash 에 pretool-chain 과 pretool-guard 가 함께 등록됨 (호출마다 가드 두 번 실행)".to_string(),
+      fix_hint: "PreToolUse ^Bash$ 의 pretool-chain 항목 제거".to_string(),
     });
   }
   // 3. 훅 포트 미수신 (등록된 pretool-chain 이 모든 Bash 를 차단)
@@ -193,17 +203,24 @@ fn check_hook_registration(config: &AppConfig, inventory: &Inventory, findings: 
       });
     }
   }
-  // 4. 허용 URL 목록
-  let required = format!("http://127.0.0.1:{hooks_port}/hook/*");
-  let sample = format!("http://127.0.0.1:{hooks_port}/hook/pretool-chain");
-  let allowed = inventory.http_hook_allowlist.iter().any(|entry| entry == &required || entry.strip_suffix('*').is_some_and(|prefix| sample.starts_with(prefix)));
-  let add_hint = format!("settings.json allowedHttpHookUrls 에 \"{required}\" 추가");
+  // 4. 허용 URL 목록 (등록된 주소마다 필요, 등록이 없으면 새 주소 기준)
+  let mut needed_urls: Vec<String> = Vec::new();
+  if guard_registered || cm_hooks.is_empty() {
+    needed_urls.push(guard_url.clone());
+  }
+  if !cm_hooks.is_empty() {
+    needed_urls.push(format!("http://127.0.0.1:{hooks_port}/hook/pretool-chain"));
+  }
+  needed_urls.retain(|url| !inventory.http_hook_allowlist.iter().any(|entry| entry == url || entry.strip_suffix('*').is_some_and(|prefix| url.starts_with(prefix))));
+  let allowed = needed_urls.is_empty();
+  let missing: Vec<String> = needed_urls.iter().filter_map(|url| url.rsplit_once('/')).map(|(base, _)| format!("\"{base}/*\"")).collect();
+  let add_hint = format!("settings.json allowedHttpHookUrls 에 {} 추가", missing.join(", "));
   let restricted = inventory.http_hook_allowlist_defined;
-  if cm_hooks.is_empty() {
+  if cm_hooks.is_empty() && !guard_registered {
     findings.push(DoctorFinding {
       level: "warn".to_string(),
       topic: "http-allowlist".to_string(),
-      message: "cm 훅 미등록 (허용 URL 필요 여부 판단 불가)".to_string(),
+      message: "Bash 가드 미등록 (허용 URL 필요 여부 판단 불가)".to_string(),
       fix_hint: if allowed || !restricted { String::new() } else { add_hint },
     });
   }
@@ -212,28 +229,29 @@ fn check_hook_registration(config: &AppConfig, inventory: &Inventory, findings: 
     findings.push(DoctorFinding { level: "ok".to_string(), topic: "http-allowlist".to_string(), message: "allowedHttpHookUrls 미지정 (HTTP 훅 제한 없음)".to_string(), fix_hint: String::new() });
   }
   else if allowed {
-    findings.push(DoctorFinding { level: "ok".to_string(), topic: "http-allowlist".to_string(), message: "allowedHttpHookUrls 에 cm 훅 URL 포함".to_string(), fix_hint: String::new() });
+    findings.push(DoctorFinding { level: "ok".to_string(), topic: "http-allowlist".to_string(), message: "allowedHttpHookUrls 에 등록된 훅 URL 포함".to_string(), fix_hint: String::new() });
   }
   else if inventory.http_hook_allowlist.is_empty() {
     // 빈 배열은 모든 HTTP 훅 차단
     findings.push(DoctorFinding {
       level: "fail".to_string(),
       topic: "http-allowlist".to_string(),
-      message: "allowedHttpHookUrls 가 빈 배열이라 모든 HTTP 훅 차단 (cm 훅이 실행되지 않음)".to_string(),
+      message: "allowedHttpHookUrls 가 빈 배열이라 모든 HTTP 훅 차단 (Bash 가드가 실행되지 않음)".to_string(),
       fix_hint: add_hint,
     });
   }
   else {
     findings.push(DoctorFinding {
-      level: "fail".to_string(), topic: "http-allowlist".to_string(), message: "cm 훅이 등록됐으나 allowedHttpHookUrls 에 URL 없음 (훅이 실행되지 않음)".to_string(), fix_hint: add_hint
+      level: "fail".to_string(), topic: "http-allowlist".to_string(), message: "등록된 훅이 allowedHttpHookUrls 에 URL 없음 (훅이 실행되지 않음)".to_string(), fix_hint: add_hint
     });
   }
 }
 // 7. 텔레메트리 점검 ----------------------------------------------------------
 fn check_telemetry(config: &AppConfig, watched: &HashMap<String, String>, findings: &mut Vec<DoctorFinding>) {
   // 1. 필수 항목 비교
-  let otlp_port = config.ports.otlp;
-  let endpoint_ok = watched.get("OTEL_EXPORTER_OTLP_ENDPOINT").is_some_and(|value| value.contains(&format!("127.0.0.1:{otlp_port}")) || value.contains(&format!("localhost:{otlp_port}")));
+  let admin_port = config.ports.admin;
+  let endpoint = watched.get("OTEL_EXPORTER_OTLP_ENDPOINT").map_or("", String::as_str);
+  let old_address = format!("OTEL_EXPORTER_OTLP_ENDPOINT 이 이전 주소 {} 를 가리킴 (아직 수집됨)", config.ports.otlp);
   let mut problems: Vec<&str> = Vec::new();
   if watched.get("CLAUDE_CODE_ENABLE_TELEMETRY").map(String::as_str) != Some("1") {
     problems.push("CLAUDE_CODE_ENABLE_TELEMETRY=1 필요");
@@ -241,33 +259,55 @@ fn check_telemetry(config: &AppConfig, watched: &HashMap<String, String>, findin
   if watched.get("OTEL_LOGS_EXPORTER").map(String::as_str) != Some("otlp") {
     problems.push("OTEL_LOGS_EXPORTER=otlp 필요");
   }
-  if !endpoint_ok {
-    problems.push("OTEL_EXPORTER_OTLP_ENDPOINT 이 cm otlp 포트를 가리키지 않음");
+  if points_at_port(endpoint, config.ports.otlp) {
+    problems.push(&old_address);
+  }
+  else if !points_at_port(endpoint, admin_port) {
+    problems.push("OTEL_EXPORTER_OTLP_ENDPOINT 이 cm 포트를 가리키지 않음");
   }
   if watched.get("OTEL_EXPORTER_OTLP_PROTOCOL").map(String::as_str) != Some("http/json") {
     problems.push("OTEL_EXPORTER_OTLP_PROTOCOL=http/json 필요");
   }
   // 2. 판정 (DISABLE_TELEMETRY 는 OTLP 내보내기를 막지 않음, 2026-11-16 실측)
   if problems.is_empty() {
-    findings.push(DoctorFinding { level: "ok".to_string(), topic: "telemetry".to_string(), message: "텔레메트리 env 가 cm otlp 포트를 가리킴".to_string(), fix_hint: String::new() });
+    findings.push(DoctorFinding { level: "ok".to_string(), topic: "telemetry".to_string(), message: "텔레메트리 env 가 cm 포트를 가리킴".to_string(), fix_hint: String::new() });
   }
   else {
-    let snippet = format!("\"env\": {{\"CLAUDE_CODE_ENABLE_TELEMETRY\":\"1\",\"OTEL_LOGS_EXPORTER\":\"otlp\",\"OTEL_EXPORTER_OTLP_ENDPOINT\":\"http://127.0.0.1:{otlp_port}\",\"OTEL_EXPORTER_OTLP_PROTOCOL\":\"http/json\"}}");
+    let snippet = format!("\"env\": {{\"CLAUDE_CODE_ENABLE_TELEMETRY\":\"1\",\"OTEL_LOGS_EXPORTER\":\"otlp\",\"OTEL_EXPORTER_OTLP_ENDPOINT\":\"http://127.0.0.1:{admin_port}\",\"OTEL_EXPORTER_OTLP_PROTOCOL\":\"http/json\"}}");
     findings.push(DoctorFinding { level: "warn".to_string(), topic: "telemetry".to_string(), message: problems.join(", "), fix_hint: format!("settings.json env 에 추가: {snippet}") });
   }
 }
 // 8. 게이트웨이 점검 ----------------------------------------------------------
 fn check_gateway(config: &AppConfig, watched: &HashMap<String, String>, findings: &mut Vec<DoctorFinding>) {
-  // 1. 기본 URL 이 꺼진 게이트웨이를 가리킴
+  // 1. 기본 URL 판별 (경로 없는 관리 포트는 모델 요청을 받지 않음)
   let gateway_port = config.ports.gateway;
-  let points_at_gateway = watched.get("ANTHROPIC_BASE_URL").is_some_and(|value| value.contains(&format!("127.0.0.1:{gateway_port}")) || value.contains(&format!("localhost:{gateway_port}")));
+  let admin_port = config.ports.admin;
+  let base_url = watched.get("ANTHROPIC_BASE_URL").map_or("", |value| value.trim_end_matches('/'));
+  let on_old_address = points_at_port(base_url, gateway_port);
+  let on_front = points_at_port(base_url, admin_port) && base_url.ends_with("/anthropic");
+  let points_at_gateway = on_old_address || on_front;
+  let move_hint = format!("settings.json env 의 ANTHROPIC_BASE_URL 을 http://127.0.0.1:{admin_port}/anthropic 로 변경");
+  if points_at_port(base_url, admin_port) && !on_front {
+    findings.push(DoctorFinding {
+      level: "fail".to_string(),
+      topic: "gateway".to_string(),
+      message: format!("ANTHROPIC_BASE_URL 이 관리 포트 {admin_port} 를 /anthropic 없이 가리킴 (API 호출 실패)"),
+      fix_hint: move_hint,
+    });
+    return;
+  }
+  // 1-1. 꺼진 게이트웨이를 가리킴
   if points_at_gateway && !config.gateway.enabled {
     findings.push(DoctorFinding {
       level: "fail".to_string(),
       topic: "gateway".to_string(),
-      message: format!("ANTHROPIC_BASE_URL 이 게이트웨이 포트 {gateway_port} 를 가리키나 gateway.enabled=false (API 호출 연결 실패)"),
+      message: "ANTHROPIC_BASE_URL 이 cm 게이트웨이를 가리키나 gateway.enabled=false (API 호출 실패)".to_string(),
       fix_hint: "~/.config/claude-monitor/config.toml 의 [gateway] enabled = false 제거(기본 true) 후 serve 재시작, 또는 settings.json env 의 ANTHROPIC_BASE_URL 제거".to_string(),
     });
+  }
+  // 1-2. 이전 주소
+  if on_old_address && config.gateway.enabled {
+    findings.push(DoctorFinding { level: "warn".to_string(), topic: "gateway".to_string(), message: format!("ANTHROPIC_BASE_URL 이 이전 주소 {gateway_port} 를 가리킴 (아직 중계됨)"), fix_hint: move_hint });
   }
   // 2. 게이트웨이 경유 시 백그라운드 모델
   if config.gateway.enabled && points_at_gateway {
@@ -292,6 +332,10 @@ fn check_gateway(config: &AppConfig, watched: &HashMap<String, String>, findings
       fix_hint: String::new(),
     });
   }
+}
+// 8-1. 로컬 포트 지시 여부 ----------------------------------------------------
+fn points_at_port(url: &str, port: u16) -> bool {
+  url.contains(&format!("127.0.0.1:{port}")) || url.contains(&format!("localhost:{port}"))
 }
 // 9. projects 폴더 점검 -------------------------------------------------------
 fn check_projects_dir(config: &AppConfig, findings: &mut Vec<DoctorFinding>) {

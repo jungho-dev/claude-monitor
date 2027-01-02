@@ -6,6 +6,8 @@ use crate::core::config::{
     ReportConfig,
 };
 use crate::core::context::{AppContext, LIVE_CHANNEL_CAPACITY, LiveCounters};
+use crate::net::common::bind_local_listener;
+use crate::net::front::run_front_server_on;
 use crate::net::gateway::BreakpointSwitch;
 use crate::power::PowerState;
 use crate::store::Store;
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 
 pub const TEST_ADMIN_TOKEN: &str = "test-admin-token-0123456789abcdef";
@@ -68,6 +71,12 @@ pub fn build_test_context(config: AppConfig) -> Arc<AppContext> {
         power: PowerState::default(),
         breakpoint,
     })
+}
+
+// 2-1. 관리 포트 서버 (앞단 경유) ---------------------------------------------
+pub async fn run_admin_server(ctx: Arc<AppContext>) -> anyhow::Result<()> {
+    let listener = bind_local_listener(ctx.config.ports.admin)?;
+    run_front_server_on(ctx, listener, Handle::current()).await
 }
 
 // 3. 빈 포트 선정 -------------------------------------------------------------

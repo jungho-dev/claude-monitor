@@ -13,12 +13,12 @@ claude-monitor/
 │   │   ├── context.rs : AppContext shared by every port and task, live counters, live-event broadcast channel
 │   │   └── model.rs : row types (ApiRequestRow with the 5m and 1h cache-creation split, project, and git_branch; OtelEventRow), DataSource, HookOutcome, LiveEvent (with Otel), status snapshot, deny round-trip constant
 │   ├── serve/
-│   │   └── mod.rs : serve entry, held port binds, detached background launch (serve.log), store and admin token setup, main and gateway runtimes, task supervision, shutdown
+│   │   └── mod.rs : serve entry, held port binds, detached background launch (serve.log), store and admin token setup, main and front runtimes, own priority set to Normal, task supervision, shutdown
 │   ├── statuscheck/
 │   │   ├── mod.rs : status --once: read-only judgment of the latest limit snapshot (ok, warn, limit, unknown, error), exit codes, one JSON line, optional state file written atomically; works without serve
 │   │   └── tests.rs : level, exit code, state file, and argument tests
 │   ├── statusline/
-│   │   ├── mod.rs : statusline command: extract limit, context, and cache metrics from stdin, post them to the hooks port within a 250 ms budget, print one line, optionally wrap an existing statusline command
+│   │   ├── mod.rs : statusline command: extract limit, context, and cache metrics from stdin, post them to the admin port within a 250 ms budget, print one line, optionally wrap an existing statusline command
 │   │   └── tests.rs : extraction, wrapping, and delivery-failure tests
 │   ├── store/
 │   │   ├── mod.rs : SQLite schema, WAL, idempotent column migration with a backfill marker, batch insert with dedupe, index cursors, daily and weekly report storage
@@ -30,7 +30,10 @@ claude-monitor/
 │   │   └── query.rs : aggregates shared by the admin API, dashboard, and report (including project and branch stats; average, maximum, and total durations of tools and hooks and average, maximum, and total model wait alongside the percentiles), per-request cost estimate from the built-in rate table and [pricing] overrides
 │   ├── net/
 │   │   ├── mod.rs : localhost HTTP ports gateway
-│   │   ├── common.rs : 127.0.0.1 server loop, Host, Origin, and Sec-Fetch-Site rejection, response helpers
+│   │   ├── common.rs : port bind, 127.0.0.1 server loop, Host, Origin, and Sec-Fetch-Site rejection, response helpers
+│   │   ├── front.rs : server of the admin port: routes by path to the gateway (/anthropic), OTLP (/v1/logs, /v1/metrics, /v1/traces), the status line, and admin; only the gateway runs on the front runtime
+│   │   ├── front/
+│   │   │   └── tests.rs : routing, a stream beside blocked admin queries, equal answers and rows on old and new addresses, request counts
 │   │   ├── admin/
 │   │   │   ├── mod.rs : admin routes, token check, aggregates, reindex, report
 │   │   │   ├── events.rs : Server-Sent Events stream of live events
@@ -145,7 +148,7 @@ claude-monitor/
 1. **Processes**
     - `serve` is the one resident process; it owns the writable database and every port.
     - `tui`, `start`, `status`, `doctor`, `index`, `report`, `hook`, and `statusline` are short-lived processes of the same exe; `start` runs only the launcher step below and exits without the dashboard.
-    - `statusline` is the statusLine command of Claude Code: it posts metrics to the hooks port and prints one line (see Data Flow, Statusline path).
+    - `statusline` is the statusLine command of Claude Code: it posts metrics to the admin port and prints one line (see Data Flow, Statusline path).
     - `status --once` opens the database read-only (it never creates the file), judges the latest limit snapshot, and needs no running `serve`; a database made before the `limit_snapshots` table exists reports unknown (exit 20), not error.
     - Launcher: with no command the exe probes the admin port; when it does not answer, it starts `serve` detached (no console, breaking away from the parent job when allowed, stderr to `serve.log`), waits up to 8 seconds for the port, and then runs the dashboard in the launcher process.
     - `tui` opens the database read-only and calls the admin API only for server status, reindex, and report generation.
@@ -154,9 +157,10 @@ claude-monitor/
     - `index` and `report` open their own writable connection; SQLite WAL mode with a 5-second busy timeout lets them run beside `serve`.
 2. **Runtimes inside serve**
     - The main thread blocks on a multi-thread tokio runtime named `cm-main`.
-    - It runs one task each for admin, OTLP, hooks (when `hooks.enabled`), the transcript indexer (when `indexer.enabled`), and the report scheduler (when `report.enabled`).
-    - The gateway runs on a dedicated OS thread, `cm-gateway`, with its own multi-thread runtime of 2 workers; the gateway is on by default and is skipped only when `gateway.enabled = false`.
-    - The split keeps long streaming relays apart from hook and indexing load.
+    - It runs one task each for the old OTLP and hooks addresses (hooks when `hooks.enabled`), the transcript indexer (when `indexer.enabled`), and the report scheduler (when `report.enabled`).
+    - The listener of the admin port (`net/front.rs`) runs on a second multi-thread runtime, `cm-front`, with 2 workers, together with the old gateway address (when `gateway.enabled`).
+    - The front relays `/anthropic` on its own runtime and hands every other request to the main runtime, where it waits for the answer, so a slow query, hook, or indexer run never holds a model stream.
+    - The old addresses keep their handlers: OTLP and the status line share one function with the front, and the gateway shares the relay code; `/api/status` counts the requests of each address.
     - With `power.enabled` (the default), a plain OS thread `cm-power` ticks every 5 seconds; this one thread owns the power request object, so it both sets and clears it.
     - With `power.keep_awake`, a `cm-power-beat` thread starts the hidden `power-beat` command of the same exe and stamps each 5-second beat; the child holds no power request, so it freezes together with the agents even if Windows keeps `serve` running.
     - At start the thread loads the stored standby gaps back into the ledger, and each new gap is written to `standby_gaps` by a short-lived `cm-power-save` thread, so database contention never delays a tick.
@@ -166,9 +170,9 @@ claude-monitor/
     - The release profile sets `panic = "unwind"` so a panic stays inside one task.
     - Every accepted connection is its own tokio task, so a handler panic ends that connection only.
     - Start order: the gateway upstream is validated, the ports are bound in the order admin, OTLP, hooks, gateway and kept until the servers take them over, and only then the store is opened and `admin.token` is written, so a second `serve` that loses the admin bind never overwrites the token.
-    - Required: admin, and hooks when `hooks.enabled`; a bind failure or an end or panic of either stops `serve` with a non-zero exit code.
+    - Required: the admin port; a bind failure, or an end of its server, of the hooks server, or a panic of any task, stops `serve` with a non-zero exit code.
     - A failure to create the `cm-power` thread is printed and `serve` continues without the standby monitor.
-    - Optional: OTLP and gateway; a bind failure skips that server with a warning, and an end of OTLP, the indexer, the report scheduler, or the gateway thread is logged and sent as a warn `Notice` live event while `serve` keeps running.
+    - Optional: the old OTLP, hooks, and gateway addresses; a bind failure skips that address with a warning, and an end of the OTLP or gateway address, the indexer, or the report scheduler is logged and sent as a warn `Notice` live event while `serve` keeps running.
     - With `hooks.enabled = false` the hooks port is not taken.
     - `Ctrl+C` leaves the wait loop and aborts every task.
     - The dashboard turns panics in its background threads into panel states instead of crashing.
@@ -206,21 +210,26 @@ config:
 flowchart LR
     CC["Claude Code<br/>transcripts, OTLP, hooks, statusLine, API calls"]
     IDX["Indexer<br/>projects folder jsonl"]
-    OT["OTLP 47331<br/>/v1/logs, /v1/metrics"]
-    HK["Hooks 47333<br/>pretool-chain, statusline"]
-    GW["Gateway 47332<br/>on by default"]
+    FR["Front 47330<br/>routes by path"]
+    OT["OTLP<br/>/v1/logs, /v1/metrics<br/>old address 47331"]
+    SL["Status line<br/>/hook/statusline"]
+    HK["Hook chain<br/>old address 47333"]
+    GW["Gateway<br/>/anthropic<br/>old address 47332"]
     GD["Guard 47321<br/>external"]
     API["Anthropic API<br/>external"]
     DB[("cm.sqlite<br/>WAL")]
-    OUT["Admin 47330, dashboard, daily report"]
+    OUT["Admin API, dashboard, daily report"]
     CC --> IDX
-    CC --> OT
+    CC --> FR
     CC --> HK
-    CC --> GW
+    FR --> OT
+    FR --> SL
+    FR --> GW
     HK --> GD
     GW --> API
     IDX --> DB
     OT --> DB
+    SL --> DB
     HK --> DB
     GW --> DB
     DB --> OUT
@@ -243,7 +252,7 @@ flowchart LR
     - Only `claude_code.*` Sum and Gauge metric points are kept, as `metric_points` rows; histograms are ignored.
     - A cumulative sum becomes a delta through a tracker kept in process memory: the first sample of a series is only a baseline, and a decrease counts as a reset; a restart of `serve` starts the baselines again.
 4. **Hook path**
-    - Claude Code posts the PreToolUse payload to `/hook/pretool-chain`; the next diagram shows the decision.
+    - A session that still has the old registration posts the PreToolUse payload to `/hook/pretool-chain` on port `47333`; the next diagram shows the decision.
 5. **Standby path**
     - Each tick compares the last beat time with the one before; a jump over `power.gap_threshold_secs` is a gap, because Modern Standby or sleep paused ordinary processes. Without a beat child the wall clock of the tick takes its place.
     - Windows may end the request on standby entry, so a gap drops it and the same tick asks again while work goes on.
@@ -259,7 +268,7 @@ flowchart LR
     - A `NO_PROXY` entry is a comma-list item matched case-insensitively as the exact host or a dot-boundary domain suffix (a leading `.` or `*.` is dropped), `*` matches all, ports are ignored, and an IP address matches exactly; there is no CIDR and no `ALL_PROXY`.
     - The CONNECT negotiation has a 15-second timeout, reads the reply one byte at a time up to 8 KiB so no tunnel body is consumed, and accepts only an HTTP/1.x 2xx status; the start-up notice and the errors name the proxy host only, never the credentials or the reply text.
     - An upstream connection error returns `502`; response headers that miss `gateway.upstream_timeout_secs` return `504`, and the streamed body has no deadline.
-    - Claude Code's own API traffic passes this path when its `env` sets `ANTHROPIC_BASE_URL=http://127.0.0.1:47332` (plus `ANTHROPIC_DEFAULT_HAIKU_MODEL`).
+    - Claude Code's own API traffic passes this path when its `env` sets `ANTHROPIC_BASE_URL=http://127.0.0.1:47330/anthropic` (plus `ANTHROPIC_DEFAULT_HAIKU_MODEL`); the prefix keeps the `/api/...` calls of Claude Code apart from the admin paths and is cut before the upstream.
     - A gzip or deflate response is decoded on a copy used by the tap only; the client always receives the original bytes, and other encodings (br, zstd, several encodings) are not inspected.
     - The decoder holds the text of a chunk until the next write, so it is flushed until the first token is seen and once more when the body is dropped: the final `message_delta` with the true `output_tokens` arrives in the last chunk together with the gzip trailer; an aborted stream keeps the start value of `message_start`.
     - The cache breakpoint is a byte splice: borrowed `RawValue` slices give the end of the first content block, the marker text of the last marked system block is inserted before its closing brace, and every other byte and the header set stay (only `Content-Length` changes).
@@ -268,7 +277,7 @@ flowchart LR
     - A tapped response whose headers carry `retry-after` or `anthropic-ratelimit-*` (and any `429`) also stores one `ratelimit_snapshots` row, written with the row once the model is known.
 7. **Statusline path**
     - Claude Code runs the statusLine command `claude-monitor statusline` and passes its JSON on stdin.
-    - The command reads at most 1 MiB, keeps only the limit, context, cache, model, session id, and cost fields, and posts them to `/hook/statusline` on the hooks port within a 250 ms budget; a delivery failure never changes the output.
+    - The command reads at most 1 MiB, keeps only the limit, context, cache, model, session id, and cost fields, and posts them to `/hook/statusline` on the admin port within a 250 ms budget; a delivery failure never changes the output.
     - It prints one line such as `5h 42% | 7d 18% | ctx 63%`; with `--wrap` it runs the existing statusline command with the same stdin and passes its output through, and `--append` adds the line after that output.
     - The route stores a `limit_snapshots` row with a server timestamp and writes no hook event; it needs `hooks.enabled`.
     - A row equal to the same session's previous row and less than 60 seconds newer is skipped, so an unchanged value is stored at most once a minute.
@@ -524,7 +533,7 @@ sequenceDiagram
 2. **Browser and rebinding defense**
     - `net/common.rs` checks every request on every port: the `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`, and any `Origin` or `Sec-Fetch-Site` header is rejected with `403`.
 3. **Admin token**
-    - Every `POST` on the admin port needs the `x-cm-token` header.
+    - Every `POST` on the admin port needs the `x-cm-token` header, except the telemetry, `/hook/statusline`, and `/anthropic` paths, which change no setting.
     - The token is 32 bytes from the OS random source, hex-encoded, written to `admin.token` at each start; the code sets no file permission, so the file inherits the data directory's access rules.
     - The comparison is an HMAC-SHA-256 tag check through `ring`, which is constant time and leaks no length.
     - `GET` endpoints, including the new aggregates, need no token; they stay behind the Host, Origin, and Sec-Fetch-Site checks.

@@ -6,8 +6,8 @@ use crate::core::model::{CounterSnapshot, LiveEvent};
 use crate::net::gateway::BreakpointSwitch;
 use crate::power::PowerState;
 use crate::store::Store;
-use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicU64, Ordering};
+use chrono::{DateTime, SecondsFormat, Utc};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 pub const LIVE_CHANNEL_CAPACITY: usize = 1024;
@@ -26,6 +26,39 @@ pub struct LiveCounters {
     pub gateway_active_streams: AtomicU64,
     pub otlp_batches: AtomicU64,
     pub index_runs: AtomicU64,
+    pub admin_hits: AddressHits,
+    pub otlp_hits: AddressHits,
+    pub hooks_hits: AddressHits,
+    pub gateway_hits: AddressHits,
+}
+
+// 1-1. 주소별 요청 수 ---------------------------------------------------------
+#[derive(Debug, Default)]
+pub struct AddressHits {
+    count: AtomicU64,
+    last_ms: AtomicI64,
+}
+
+impl AddressHits {
+    /// 요청 한 건 기록 (`/health` 확인은 주소를 쓰는 것으로 세지 않음).
+    pub fn record_request(&self, path: &str) {
+        if path == "/health" {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 기동 뒤 요청 수와 마지막 요청 시각 (UTC, 없으면 `None`).
+    pub fn read_hits(&self) -> (u64, Option<String>) {
+        let count = self.count.load(Ordering::Relaxed);
+        let last_hit = (count > 0)
+            .then(|| DateTime::from_timestamp_millis(self.last_ms.load(Ordering::Relaxed)))
+            .flatten()
+            .map(|moment| moment.to_rfc3339_opts(SecondsFormat::Millis, true));
+        (count, last_hit)
+    }
 }
 
 // 2. 공유 상태 ----------------------------------------------------------------

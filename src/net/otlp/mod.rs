@@ -14,9 +14,8 @@ mod tests;
 use crate::core::context::AppContext;
 use crate::core::model::LiveEvent;
 use crate::net::common::{
-    ResponseBody, full_body, json_response, serve_local_http, serve_local_listener, text_response,
+    ResponseBody, bind_local_listener, full_body, json_response, serve_held_listener, text_response,
 };
-use anyhow::Context;
 use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -46,25 +45,17 @@ enum PayloadFormat {
 
 // 1. OTLP 수신 서버 -----------------------------------------------------------
 pub async fn run_otlp_server(ctx: Arc<AppContext>) -> anyhow::Result<()> {
-    let port = ctx.config.ports.otlp;
-    serve_local_http(port, move |req| {
-        let ctx = Arc::clone(&ctx);
-        async move { handle_otlp_request(ctx, req).await }
-    })
-    .await
+    let listener = bind_local_listener(ctx.config.ports.otlp)?;
+    run_otlp_server_on(ctx, listener).await
 }
 
-/// 선점한 std 리스너로 OTLP 서버 실행.
+/// 선점한 std 리스너로 OTLP 서버 실행 (이전 주소, 새 주소는 앞단의 `/v1/*`).
 pub async fn run_otlp_server_on(
     ctx: Arc<AppContext>,
     listener: std::net::TcpListener,
 ) -> anyhow::Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("OTLP 리스너 비차단 전환 실패")?;
-    let listener =
-        tokio::net::TcpListener::from_std(listener).context("OTLP 리스너 런타임 등록 실패")?;
-    serve_local_listener(listener, move |req| {
+    serve_held_listener(listener, move |req| {
+        ctx.counters.otlp_hits.record_request(req.uri().path());
         let ctx = Arc::clone(&ctx);
         async move { handle_otlp_request(ctx, req).await }
     })
@@ -72,7 +63,7 @@ pub async fn run_otlp_server_on(
 }
 
 // 2. 수신 요청 처리 -----------------------------------------------------------
-async fn handle_otlp_request(
+pub(crate) async fn handle_otlp_request(
     ctx: Arc<AppContext>,
     req: Request<Incoming>,
 ) -> Response<ResponseBody> {

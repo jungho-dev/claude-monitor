@@ -27,7 +27,7 @@ struct CliArgs {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// 상주 서버 실행 (관리·OTLP·훅·게이트웨이 포트)
+    /// 상주 서버 실행 (관리 포트 하나로 관리·OTLP·모델 중계·한도 접수, 이전 주소 셋도 함께 수신)
     Serve,
     /// serve 분리 상주 보장 후 종료 (로그온 실행용, TUI 없음)
     Start,
@@ -42,7 +42,7 @@ enum CliCommand {
     },
     /// command 훅 클라이언트 (stdin JSON 을 훅 포트로 중계)
     Hook { route: String },
-    /// statusLine 연동 (stdin 지표를 훅 포트로 전송하고 한 줄 출력)
+    /// statusLine 연동 (stdin 지표를 관리 포트로 전송하고 한 줄 출력)
     Statusline {
         /// 기존 statusline 명령 감싸기 (-- 뒤에 명령과 인자, stdout 그대로 통과)
         #[arg(long, requires = "command")]

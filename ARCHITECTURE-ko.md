@@ -13,12 +13,12 @@ claude-monitor/
 │   │   ├── context.rs : 모든 포트와 작업이 공유하는 AppContext, 실시간 카운터, 실시간 이벤트 broadcast 채널
 │   │   └── model.rs : 기록 행 형태(5분·1시간 캐시 쓰기 분리, project, git_branch를 가진 ApiRequestRow와 OtelEventRow), DataSource, HookOutcome, LiveEvent(Otel 포함), 상태 스냅샷, 거부 재왕복 상수
 │   ├── serve/
-│   │   └── mod.rs : serve 진입, 포트 바인드 보유, 배경 분리 기동(serve.log), 저장소와 관리 토큰 준비, 주·게이트웨이 런타임, 작업 감독, 종료
+│   │   └── mod.rs : serve 진입, 포트 바인드 보유, 배경 분리 기동(serve.log), 저장소와 관리 토큰 준비, 주·앞단 런타임, 자기 우선순위를 보통으로 설정, 작업 감독, 종료
 │   ├── statuscheck/
 │   │   ├── mod.rs : status --once: 최신 한도 스냅샷을 읽기 전용으로 판정(ok, warn, limit, unknown, error), 종료 코드, JSON 한 줄, 선택적 상태 파일 원자적 쓰기, serve 없이 동작
 │   │   └── tests.rs : 판정 수준, 종료 코드, 상태 파일, 인자 테스트
 │   ├── statusline/
-│   │   ├── mod.rs : statusline 명령: stdin에서 한도·컨텍스트·캐시 지표 추출, 250 ms 예산 안에 훅 포트로 전송, 한 줄 출력, 기존 statusline 명령 감싸기 선택
+│   │   ├── mod.rs : statusline 명령: stdin에서 한도·컨텍스트·캐시 지표 추출, 250 ms 예산 안에 관리 포트로 전송, 한 줄 출력, 기존 statusline 명령 감싸기 선택
 │   │   └── tests.rs : 추출, 감싸기, 전송 실패 테스트
 │   ├── store/
 │   │   ├── mod.rs : SQLite 스키마, WAL, 백필 표식을 남기는 멱등 열 추가 마이그레이션, 중복 제거 적재 묶음 기록, 색인 커서, 일일·주간 리포트 보관
@@ -30,7 +30,10 @@ claude-monitor/
 │   │   └── query.rs : 관리 API·대시보드·리포트 공용 집계(프로젝트·브랜치 통계 포함, 백분위와 함께 도구·훅의 평균·최대·합계 소요 시간과 모델 대기의 평균·최대·합계), 내장 단가표와 [pricing] 덮어쓰기로 요청 단위 비용 추정
 │   ├── net/
 │   │   ├── mod.rs : localhost HTTP 포트 묶음
-│   │   ├── common.rs : 127.0.0.1 서버 루프, Host·Origin·Sec-Fetch-Site 거부, 응답 공용 형태
+│   │   ├── common.rs : 포트 바인드, 127.0.0.1 서버 루프, Host·Origin·Sec-Fetch-Site 거부, 응답 공용 형태
+│   │   ├── front.rs : 관리 포트의 서버: 경로에 따라 게이트웨이(/anthropic), OTLP(/v1/logs, /v1/metrics, /v1/traces), 상태 줄, 관리로 나누며 게이트웨이만 앞단 런타임에서 실행
+│   │   ├── front/
+│   │   │   └── tests.rs : 경로 판별, 막힌 관리 조회 옆의 스트림, 이전·새 주소의 같은 응답과 행, 요청 수
 │   │   ├── admin/
 │   │   │   ├── mod.rs : 관리 경로, 토큰 검사, 집계, 재색인, 리포트
 │   │   │   ├── events.rs : 실시간 이벤트 Server-Sent Events 스트림
@@ -145,7 +148,7 @@ claude-monitor/
 1. **프로세스**
     - `serve`가 쓰기 가능한 데이터베이스와 모든 포트를 소유하는 유일한 상주 프로세스
     - `tui`, `start`, `status`, `doctor`, `index`, `report`, `hook`, `statusline`은 같은 exe의 단명 프로세스이며, `start`는 아래 런처 단계만 실행하고 대시보드 없이 종료
-    - `statusline`은 Claude Code의 statusLine 명령으로, 지표를 훅 포트로 보내고 한 줄을 출력(데이터 흐름의 statusline 경로 참고)
+    - `statusline`은 Claude Code의 statusLine 명령으로, 지표를 관리 포트로 보내고 한 줄을 출력(데이터 흐름의 statusline 경로 참고)
     - `status --once`는 데이터베이스를 읽기 전용으로 열고(파일을 만들지 않음) 최신 한도 스냅샷을 판정하며 실행 중인 `serve`가 필요 없으며, `limit_snapshots` 표가 생기기 전에 만든 데이터베이스는 오류가 아니라 알 수 없음(종료 코드 20)으로 보고
     - 런처: 명령 없이 실행하면 exe가 관리 포트를 확인하고, 응답하지 않으면 `serve`를 분리 실행(콘솔 없음, 허용되면 부모 Job 이탈, stderr는 `serve.log`)하고 최대 8초 포트를 기다린 뒤 런처 프로세스에서 대시보드를 실행
     - `tui`는 데이터베이스를 읽기 전용으로 열고, 서버 상태·재색인·리포트 생성에만 관리 API를 호출
@@ -154,9 +157,10 @@ claude-monitor/
     - `index`와 `report`는 자체 쓰기 연결을 열며, SQLite WAL 모드와 5초 busy timeout 덕에 `serve`와 함께 실행 가능
 2. **serve 안의 런타임**
     - 메인 스레드는 `cm-main`이라는 multi-thread tokio 런타임에서 대기
-    - 관리, OTLP, 훅(`hooks.enabled`일 때), 기록 색인기(`indexer.enabled`일 때), 리포트 스케줄러(`report.enabled`일 때)가 작업 하나씩으로 돌아감
-    - 게이트웨이는 전용 OS 스레드 `cm-gateway`에서 worker 2개짜리 자체 multi-thread 런타임으로 실행하며, 기본 켜짐이고 `gateway.enabled = false`일 때만 생략
-    - 이렇게 나누면 긴 스트리밍 중계가 훅·색인 부하와 섞이지 않음
+    - 이전 OTLP·훅 주소(훅은 `hooks.enabled`일 때), 기록 색인기(`indexer.enabled`일 때), 리포트 스케줄러(`report.enabled`일 때)가 작업 하나씩으로 돌아감
+    - 관리 포트의 리스너(`net/front.rs`)는 worker 2개짜리 두 번째 multi-thread 런타임 `cm-front`에서 이전 게이트웨이 주소(`gateway.enabled`일 때)와 함께 실행
+    - 앞단은 `/anthropic`을 자기 런타임에서 중계하고 나머지 요청은 모두 주 런타임에 넘겨 응답을 기다리므로, 느린 조회·훅·색인이 모델 스트림을 붙잡지 않음
+    - 이전 주소는 처리기를 그대로 유지: OTLP와 상태 줄은 앞단과 같은 함수를, 게이트웨이는 같은 중계 코드를 쓰며, `/api/status`가 주소별 요청 수를 셈
     - `power.enabled`(기본값)이면 일반 OS 스레드 `cm-power`가 5초마다 돌며, 전원 요청 객체를 소유하는 이 스레드 하나가 설정과 해제를 모두 맡음
     - `power.keep_awake`이면 `cm-power-beat` 스레드가 같은 exe의 숨은 `power-beat` 명령을 띄우고 5초마다 오는 박동 시각을 기록하며, 자식은 전원 요청이 없으므로 Windows가 `serve`만 계속 실행해도 에이전트와 함께 멈춤
     - 시작할 때 이 스레드가 저장된 대기 구간을 기록으로 다시 불러오고, 새 대기 구간은 단명 스레드 `cm-power-save`가 `standby_gaps`에 기록하므로 DB 경합이 주기를 막지 않음
@@ -166,9 +170,9 @@ claude-monitor/
     - release 프로필의 `panic = "unwind"`로 panic이 작업 하나 안에 머묾
     - 수락한 연결마다 별도 tokio 작업이므로 핸들러 panic은 그 연결만 끝냄
     - 기동 순서: 게이트웨이 상류를 검증하고, 관리, OTLP, 훅, 게이트웨이 순으로 포트를 바인딩해 서버가 인수할 때까지 유지하며, 그 뒤에야 저장소를 열고 `admin.token`을 기록하므로 관리 바인딩에 진 두 번째 `serve`는 토큰을 덮어쓰지 않음
-    - 필수: 관리, 그리고 `hooks.enabled`일 때의 훅. 바인딩 실패나 둘 중 하나의 종료·panic이 있으면 `serve`가 0 이 아닌 종료 코드로 멈춤
+    - 필수: 관리 포트. 바인딩 실패, 그 서버나 훅 서버의 종료, 작업의 panic이 있으면 `serve`가 0 이 아닌 종료 코드로 멈춤
     - `cm-power` 스레드 생성 실패는 출력만 하고 `serve`는 대기 감시 없이 계속 실행
-    - 선택: OTLP와 게이트웨이. 바인딩 실패는 경고와 함께 그 서버를 건너뛰고, OTLP·색인기·리포트 스케줄러·게이트웨이 스레드의 종료는 로그와 warn `Notice` 실시간 이벤트로 알리고 `serve`는 계속 실행
+    - 선택: 이전 OTLP·훅·게이트웨이 주소. 바인딩 실패는 경고와 함께 그 주소를 건너뛰고, OTLP·게이트웨이 주소와 색인기·리포트 스케줄러의 종료는 로그와 warn `Notice` 실시간 이벤트로 알리고 `serve`는 계속 실행
     - `hooks.enabled = false`이면 훅 포트를 점유하지 않음
     - `Ctrl+C`가 대기 루프를 빠져나와 모든 작업을 중단
     - 대시보드는 배경 스레드의 panic을 종료 대신 패널 상태로 바꿈
@@ -206,21 +210,26 @@ config:
 flowchart LR
     CC["Claude Code<br/>기록, OTLP, 훅, statusLine, API 호출"]
     IDX["색인기<br/>projects 폴더 jsonl"]
-    OT["OTLP 47331<br/>/v1/logs, /v1/metrics"]
-    HK["훅 47333<br/>pretool-chain, statusline"]
-    GW["게이트웨이 47332<br/>기본 켜짐"]
+    FR["앞단 47330<br/>경로별 분기"]
+    OT["OTLP<br/>/v1/logs, /v1/metrics<br/>이전 주소 47331"]
+    SL["상태 줄<br/>/hook/statusline"]
+    HK["훅 체인<br/>이전 주소 47333"]
+    GW["게이트웨이<br/>/anthropic<br/>이전 주소 47332"]
     GD["가드 47321<br/>외부"]
     API["Anthropic API<br/>외부"]
     DB[("cm.sqlite<br/>WAL")]
-    OUT["관리 47330, 대시보드, 일일 리포트"]
+    OUT["관리 API, 대시보드, 일일 리포트"]
     CC --> IDX
-    CC --> OT
+    CC --> FR
     CC --> HK
-    CC --> GW
+    FR --> OT
+    FR --> SL
+    FR --> GW
     HK --> GD
     GW --> API
     IDX --> DB
     OT --> DB
+    SL --> DB
     HK --> DB
     GW --> DB
     DB --> OUT
@@ -243,7 +252,7 @@ flowchart LR
     - `claude_code.*`의 Sum·Gauge 지표 점만 `metric_points` 행으로 남기고 히스토그램은 무시
     - 누적 합계는 프로세스 메모리에 둔 추적기로 증분이 됨: 계열의 첫 표본은 기준값일 뿐이고 값이 줄면 초기화로 보며, `serve`를 다시 시작하면 기준이 처음부터 다시 잡힘
 4. **훅 경로**
-    - Claude Code가 PreToolUse 페이로드를 `/hook/pretool-chain`으로 보내며, 판정은 다음 다이어그램에 나옴
+    - 이전 등록이 남은 세션이 PreToolUse 페이로드를 포트 `47333`의 `/hook/pretool-chain`으로 보내며, 판정은 다음 다이어그램에 나옴
 5. **대기 경로**
     - 주기마다 마지막 박동 시각을 이전 값과 비교하며, `power.gap_threshold_secs`를 넘는 도약은 최신 대기나 절전으로 일반 프로세스가 멈췄던 구간이므로 대기 구간으로 봄. 박동 자식이 없으면 주기의 벽시계로 비교
     - Windows가 대기 진입 때 요청을 끝낼 수 있으므로, 구간이 생기면 요청을 버리고 작업이 이어지는 동안 같은 주기에서 다시 요청
@@ -259,7 +268,7 @@ flowchart LR
     - `NO_PROXY` 항목은 쉼표 목록의 한 칸이며 대소문자를 가리지 않고 호스트 전체나 점 경계의 도메인 접미와 맞춤(앞의 `.`와 `*.`는 뗌), `*`는 전체, 포트는 무시, IP 주소는 정확 일치이며 CIDR과 `ALL_PROXY`는 없음
     - CONNECT 협상은 15초 시한이 있고, 터널 본문을 삼키지 않도록 응답을 한 바이트씩 8 KiB까지 읽으며 HTTP/1.x 2xx 상태만 받음: 시작 알림과 오류에는 프록시 호스트만 나오고 자격 증명과 응답 문구는 나오지 않음
     - 상류 연결 오류는 `502`, 응답 헤더가 `gateway.upstream_timeout_secs` 안에 오지 않으면 `504`를 반환하며, 스트리밍 본문에는 시한이 없음
-    - Claude Code의 `env`에 `ANTHROPIC_BASE_URL=http://127.0.0.1:47332`(와 `ANTHROPIC_DEFAULT_HAIKU_MODEL`)를 두면 Claude Code 자신의 API 트래픽이 이 경로를 지남
+    - Claude Code의 `env`에 `ANTHROPIC_BASE_URL=http://127.0.0.1:47330/anthropic`(와 `ANTHROPIC_DEFAULT_HAIKU_MODEL`)을 두면 Claude Code 자신의 API 트래픽이 이 경로를 지나며, 접두사는 Claude Code의 `/api/...` 호출을 관리 경로와 구분하고 상류로 보내기 전에 떼어 냄
     - gzip·deflate 응답은 tap이 쓰는 사본만 해제하고 클라이언트에는 항상 원본 바이트를 전달하며, 그 밖의 인코딩(br, zstd, 다중 인코딩)은 사용량을 읽지 않음
     - 해제기는 한 조각의 텍스트를 다음 쓰기까지 쥐고 있어 첫 토큰을 볼 때까지, 그리고 본문이 drop될 때 한 번 더 flush함: 실제 `output_tokens`가 든 마지막 `message_delta`는 gzip 트레일러와 함께 마지막 조각에 오며, 중단된 스트림에는 `message_start`의 시작 값이 남음
     - 캐시 중단점은 바이트 삽입: 빌린 `RawValue` 조각으로 첫 콘텐츠 블록의 끝을 찾고, 마지막으로 표시된 system 블록의 표시 원문을 닫는 중괄호 앞에 넣으며, 나머지 바이트와 헤더는 그대로임(`Content-Length`만 바뀜)
@@ -268,7 +277,7 @@ flowchart LR
     - 계측한 응답의 헤더에 `retry-after`나 `anthropic-ratelimit-*`가 있으면(`429`는 항상) 모델이 확정된 뒤 행과 함께 `ratelimit_snapshots` 행 하나를 저장
 7. **statusline 경로**
     - Claude Code가 statusLine 명령 `claude-monitor statusline`을 실행하고 JSON을 stdin으로 전달
-    - 명령은 최대 1 MiB만 읽고 한도·컨텍스트·캐시·모델·세션 id·비용 필드만 추려 훅 포트의 `/hook/statusline`으로 250 ms 예산 안에 전송하며, 전송 실패는 출력을 바꾸지 않음
+    - 명령은 최대 1 MiB만 읽고 한도·컨텍스트·캐시·모델·세션 id·비용 필드만 추려 관리 포트의 `/hook/statusline`으로 250 ms 예산 안에 전송하며, 전송 실패는 출력을 바꾸지 않음
     - `5h 42% | 7d 18% | ctx 63%` 같은 한 줄을 출력하고, `--wrap`이면 기존 statusline 명령을 같은 stdin으로 실행해 그 출력을 그대로 통과시키고 `--append`는 그 출력 뒤에 한 줄을 붙임
     - 경로는 서버 시각을 붙여 `limit_snapshots` 행을 저장하고 훅 이벤트는 기록하지 않으며 `hooks.enabled`가 필요
     - 같은 세션의 직전 행과 같고 60초 미만으로 새 행은 건너뛰므로 변하지 않은 값은 최대 1분에 한 번 저장
@@ -524,7 +533,7 @@ sequenceDiagram
 2. **브라우저·rebinding 방어**
     - `net/common.rs`가 모든 포트의 모든 요청을 검사: `Host` 헤더는 `127.0.0.1:<포트>` 또는 `localhost:<포트>`여야 하고, `Origin`이나 `Sec-Fetch-Site` 헤더가 있으면 `403`으로 거부
 3. **관리 토큰**
-    - 관리 포트의 모든 `POST`는 `x-cm-token` 헤더가 필요
+    - 관리 포트의 모든 `POST`는 `x-cm-token` 헤더가 필요하며, 설정을 바꾸지 않는 텔레메트리, `/hook/statusline`, `/anthropic` 경로는 예외
     - 토큰은 OS 난수 32 byte를 hex로 인코딩해 시작할 때마다 `admin.token`에 기록하며, 코드가 파일 권한을 따로 설정하지 않으므로 파일은 데이터 폴더의 접근 규칙을 상속
     - 비교는 `ring`의 HMAC-SHA-256 태그 검증이며 상수 시간이고 길이를 노출하지 않음
     - 새 집계를 포함한 `GET` 엔드포인트는 토큰이 필요 없으며 Host, Origin, Sec-Fetch-Site 검사 뒤에 있음

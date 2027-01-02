@@ -1,6 +1,7 @@
 //! net/common.rs
 //! 127.0.0.1 전용 HTTP 서버 루프, 브라우저 발신 차단, 응답 본문 공용 형태.
 
+use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -84,17 +85,27 @@ pub(crate) fn reject_non_local<B>(req: &Request<B>, port: u16) -> Option<Respons
     None
 }
 
-// 5. 서버 루프 ----------------------------------------------------------------
-/// 127.0.0.1:port 바인드 후 수신 루프 위임.
-pub async fn serve_local_http<F, Fut>(port: u16, handler: F) -> anyhow::Result<()>
+// 5. 포트 선점 ----------------------------------------------------------------
+/// 127.0.0.1:port 바인드 (서버를 띄울 때까지 쥐고 있는 std 리스너).
+pub fn bind_local_listener(port: u16) -> anyhow::Result<std::net::TcpListener> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    std::net::TcpListener::bind(addr).map_err(|err| anyhow::anyhow!("포트 수신 실패 {addr}: {err}"))
+}
+
+// 5-1. 선점 리스너 수신 -------------------------------------------------------
+/// 선점한 std 리스너를 현재 런타임에 등록하고 수신 루프 위임.
+pub async fn serve_held_listener<F, Fut>(
+    listener: std::net::TcpListener,
+    handler: F,
+) -> anyhow::Result<()>
 where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Response<ResponseBody>> + Send + 'static,
 {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|err| anyhow::anyhow!("포트 수신 실패 {addr}: {err}"))?;
+    listener
+        .set_nonblocking(true)
+        .context("리스너 비차단 전환 실패")?;
+    let listener = TcpListener::from_std(listener).context("리스너 런타임 등록 실패")?;
     serve_local_listener(listener, handler).await
 }
 
