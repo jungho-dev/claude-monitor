@@ -334,7 +334,7 @@ cargo uninstall claude-monitor
     - `gateway.upstream_timeout_secs` limits the wait for upstream response headers (`504` on timeout); a streamed body has no deadline after the headers arrive.
     - `gateway.cache_breakpoint` (default `false`) adds one `cache_control` breakpoint after the `CLAUDE.md` block of a subagent request, so a new agent of the same type can read that block from the prompt cache; `POST /api/breakpoint` changes it without a restart.
     - `hooks.rewrite_notice` (default `true`) adds the `[cm]` rewrite note to the hook's `additionalContext`; `false` keeps only the guard's own context.
-    - `indexer.skill_read_tools` names the tools whose read of a `skills/<name>/SKILL.md` counts as a skill load: a full tool name (`Read`), or an MCP tool name without `mcp__<server>__` (`read-whole-files`); after a tool is renamed, add the new name and restart `serve`, and the next index run re-reads the `backfill_days` window once, so reads made under the new name before the restart count too. Removing a name keeps the reads already counted, and an empty list counts none.
+    - `indexer.skill_read_tools` names the tools whose read of a `skills/<name>/SKILL.md` counts as a skill load: a full tool name (`Read`), or an MCP tool name without `mcp__<server>__` (`fs-read`); after a tool is renamed, add the new name and restart `serve`, and the next index run re-reads the `backfill_days` window once, so reads made under the new name before the restart count too. Removing a name keeps the reads already counted, and an empty list counts none.
     - `report.language` (`"ko"` or `"en"`, default `"en"`) sets the language of the scheduled report text.
     - `power.enabled` starts the standby monitor thread; `power.keep_awake` asks Windows to postpone system sleep (one power request object with `PowerRequestSystemRequired` and `PowerRequestExecutionRequired`, never `PowerRequestDisplayRequired`) while a gateway stream is open or a gateway request or hook call happened within `power.awake_grace_secs`; a pause larger than `power.gap_threshold_secs` between two beats of the heartbeat child (between two monitor ticks when `power.keep_awake` is off or the child is gone) is recorded as a standby gap.
 
@@ -366,7 +366,7 @@ enabled = true
 # projects_dir = "C:/Users/<user>/.claude/projects"
 interval_secs = 30
 backfill_days = 7
-skill_read_tools = ["Read", "read-whole-files", "file-read"]
+skill_read_tools = ["Read", "fs-read", "read-whole-files", "file-read"]
 
 [report]
 enabled = true

@@ -191,7 +191,7 @@ impl Default for IndexerConfig {
             projects_dir: None,
             interval_secs: 30,
             backfill_days: 7,
-            skill_read_tools: ["Read", "read-whole-files", "file-read"]
+            skill_read_tools: ["Read", "fs-read", "read-whole-files", "file-read"]
                 .map(String::from)
                 .to_vec(),
         }

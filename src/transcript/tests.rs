@@ -763,11 +763,11 @@ const SKILL_MAIN_TRANSCRIPT: &str = concat!(
 // 읽기 형태별 호출 (paths·items·Read 는 셈, 중간부터 읽기·줄 범위·검색·편집·Bash·다른 파일은 제외, 실패한 읽기는 뺌)
 const SKILL_READ_TRANSCRIPT: &str = concat!(
     r#"{"type":"assistant","timestamp":"2026-11-10T15:00:00.000Z","sessionId":"sess-skill","message":{"content":["#,
-    r#"{"type":"tool_use","id":"toolu_R1","name":"mcp__rust-fs-mcp__read-whole-files","input":{"paths":["C:\\Users\\dev\\.claude\\skills\\alpha\\SKILL.md","C:/Users/dev/.claude/skills/beta/SKILL.md","C:/Users/dev/.claude/skills/beta/skill.md","C:/Users/dev/.claude/skills/beta/instruction/main.md"]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R1","name":"mcp__rust-fs-mcp__fs-read","input":{"paths":["C:\\Users\\dev\\.claude\\skills\\alpha\\SKILL.md","C:/Users/dev/.claude/skills/beta/SKILL.md","C:/Users/dev/.claude/skills/beta/skill.md","C:/Users/dev/.claude/skills/beta/instruction/main.md"]}},"#,
     r#"{"type":"tool_use","id":"toolu_R2","name":"mcp__rust-fs-mcp__file-read","input":{"items":[{"path":"D:/repo/.claude/skills/gamma/SKILL.md","offset":0},{"path":"D:/repo/.claude/skills/delta/SKILL.md","offset":5800}]}},"#,
     r#"{"type":"tool_use","id":"toolu_R3","name":"Read","input":{"file_path":"/home/dev/.claude/skills/alpha/SKILL.md"}},"#,
     r#"{"type":"tool_use","id":"toolu_R4","name":"Read","input":{"file_path":"/home/dev/.claude/skills/alpha/SKILL.md","offset":40}},"#,
-    r#"{"type":"tool_use","id":"toolu_R5","name":"mcp__rust-fs-mcp__read-file-lines","input":{"items":[{"path":"C:/Users/dev/.claude/skills/alpha/SKILL.md"}]}},"#,
+    r#"{"type":"tool_use","id":"toolu_R5","name":"mcp__rust-fs-mcp__fs-lines","input":{"items":[{"path":"C:/Users/dev/.claude/skills/alpha/SKILL.md"}]}},"#,
     r#"{"type":"tool_use","id":"toolu_R6","name":"mcp__rust-fs-mcp__fs-search","input":{"items":[{"path":"C:/Users/dev/.claude/skills/alpha/SKILL.md","pattern":"x"}]}},"#,
     r#"{"type":"tool_use","id":"toolu_R7","name":"Edit","input":{"file_path":"C:/Users/dev/.claude/skills/alpha/SKILL.md"}},"#,
     r#"{"type":"tool_use","id":"toolu_R8","name":"Bash","input":{"command":"cat C:/Users/dev/.claude/skills/alpha/SKILL.md"}},"#,
@@ -906,7 +906,7 @@ fn new_skill_read_tool_name_counts_reads_already_indexed() {
     let mut workspace = prepare_fixture_workspace("skill-read-names");
     let folder = workspace.projects_dir.join("skill-folder");
     fs::create_dir_all(&folder).expect("프로젝트 폴더");
-    let renamed = SKILL_READ_TRANSCRIPT.replace("__read-whole-files", "__open-files");
+    let renamed = SKILL_READ_TRANSCRIPT.replace("__fs-read", "__open-files");
     fs::write(folder.join("sess-skill.jsonl"), renamed).expect("읽기 기록");
     index_transcripts_once(&workspace.config, &workspace.store).expect("색인");
     assert_eq!(load_skill_rows(&workspace.store).len(), 3);
